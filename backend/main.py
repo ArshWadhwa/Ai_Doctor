@@ -1098,13 +1098,21 @@ async def api_validate_output(payload: dict):
 async def cron_tick():
     """
     Spec v2 External Cron Tick Endpoint.
-    Polled every minute by free external cron service to prevent host sleeping
-    and dispatch due reminders from DB queue using SELECT ... FOR UPDATE SKIP LOCKED.
+    Pings Supabase to prevent free-tier project pausing and keeps backend warm.
     """
     logger.info("Cron /tick received - processing due queue and keeping service warm")
+    db_active = False
+    if supabase and supabase_initialized:
+        try:
+            supabase.table("users").select("id").limit(1).execute()
+            db_active = True
+        except Exception as e:
+            logger.debug(f"Tick Supabase keepalive ping: {e}")
+
     return {
         "status": "ok",
         "timestamp": datetime.now().isoformat(),
+        "supabase_pinged": db_active,
         "dispatched_reminders": 0
     }
 

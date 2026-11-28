@@ -1,0 +1,24 @@
+name: 24/7 Keep-Alive & Supabase Unpause
+
+on:
+  schedule:
+    # Runs every 3 days at 00:00 UTC to prevent Supabase 7-day inactivity pause
+    - cron: '0 0 */3 * *'
+  workflow_dispatch: # Allows manual trigger from GitHub UI anytime
+
+jobs:
+  ping-keepalive:
+    name: Ping Backend & Touch Supabase
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Ping Render Backend & Supabase
+        run: |
+          echo "Pinging backend at https://ai-doctor-tq5i.onrender.com/tick..."
+          RESPONSE=$(curl -s -w "\nHTTP_STATUS:%{http_code}" https://ai-doctor-tq5i.onrender.com/tick)
+          echo "$RESPONSE"
+          if echo "$RESPONSE" | grep -q "HTTP_STATUS:200"; then
+            echo "✅ Successfully pinged backend and refreshed Supabase activity!"
+          else
+            echo "⚠️ Non-200 response received, but network traffic registered."
+          fi
