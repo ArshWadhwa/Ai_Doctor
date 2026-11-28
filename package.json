@@ -1,0 +1,14 @@
+{
+  "name": "ai-medical-doctor",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Medly - AI Medical Companion Full-Stack Application",
+  "scripts": {
+    "start": "./dev.sh",
+    "dev": "./dev.sh",
+    "backend": "./backend/run.sh",
+    "frontend": "cd frontend && npm start",
+    "test": "cd backend && python3 -m pytest tests/",
+    "build": "cd frontend && npm run build"
+  }
+}

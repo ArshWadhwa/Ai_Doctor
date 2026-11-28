@@ -15,29 +15,45 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 
 # Primary and fallback models for text consultations
 TEXT_MODELS = [
-    "liquid/lfm-2.5-2.6b:free",
+    "openrouter/free",
     "nvidia/nemotron-3.5-lightning:free",
-    "inclusionai/ling-3.0-flash-sante:free",
-    "qwen/qwen3.8-27b:free"
+    "google/gemma-4-26b-a4b-it:free",
+    "liquid/lfm-3-1.7b:free"
 ]
 
 # Vision models for OpenRouter fallback
 VISION_MODELS = [
-    "inclusionai/ling-3.0-flash-vl:free"
+    "openrouter/free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "inclusionai/ling-3.2-flash:free"
 ]
 
 _groq_client = None
+_groq_disabled = False
 
 def get_groq_client():
     """Get or create a singleton Groq client"""
-    global _groq_client
-    if _groq_client is None and GROQ_API_KEY:
+    global _groq_client, _groq_disabled
+    current_key = os.getenv("GROQ_API_KEY")
+    if not current_key or current_key.startswith("your_"):
+        return None
+    if _groq_disabled:
+        return None
+    if _groq_client is None:
         try:
-            _groq_client = Groq(api_key=GROQ_API_KEY)
+            _groq_client = Groq(api_key=current_key)
         except Exception as e:
             logger.warning(f"Could not initialize Groq client: {e}")
             _groq_client = None
     return _groq_client
+
+def reset_groq_client(new_key: str = None):
+    """Reset Groq client state when a new API key is provided"""
+    global _groq_client, _groq_disabled
+    _groq_disabled = False
+    _groq_client = None
+    if new_key:
+        os.environ["GROQ_API_KEY"] = new_key
 
 def encode_image(image_path: str) -> str:
     """Encode local image file to base64 string"""
@@ -130,10 +146,34 @@ def clean_medical_text(text: str) -> str:
 
 def analyze_text_only(query: str, model: str = None) -> str:
     """
-    Analyze text-only medical consultation using OpenRouter with automatic fallback across free models.
+    Analyze text-only medical consultation using Groq first for sub-second responses,
+    with automatic fallback across free OpenRouter models.
     """
+    # 1. Try Groq first for high-speed, reliable clinical completion
+    groq_client = get_groq_client()
+    if groq_client:
+        for groq_model in ["openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b"]:
+            try:
+                chat_completion = groq_client.chat.completions.create(
+                    messages=[{"role": "user", "content": query}],
+                    model=groq_model,
+                    temperature=0.3,
+                    max_tokens=1000,
+                )
+                if chat_completion.choices and len(chat_completion.choices) > 0:
+                    content = chat_completion.choices[0].message.content
+                    if content and content.strip():
+                        return clean_medical_text(content)
+            except Exception as e:
+                logger.warning(f"Groq text model {groq_model} failed: {e}, falling back...")
+                if "invalid_api_key" in str(e).lower() or "401" in str(e):
+                    global _groq_disabled
+                    _groq_disabled = True
+                    break
+
+    # 2. Fallback to OpenRouter
     if not OPENROUTER_API_KEY:
-        return "OpenRouter API key is not configured. Please check backend environment settings."
+        return "Clinical service temporarily unavailable. Please verify API credentials in backend/.env."
 
     headers = {
         "Authorization": f"Bearer {OPENROUTER_API_KEY}",

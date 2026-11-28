@@ -26,6 +26,8 @@ interface ConsultationResult {
   transcription: string;
   analysis: string;
   audio_url?: string;
+  is_emergency?: boolean;
+  red_flag_category?: string;
 }
 
 const ConsultationPage: React.FC = () => {
@@ -473,24 +475,55 @@ const ConsultationPage: React.FC = () => {
                 </div>
               )}
 
-              {/* Primary AI Doctor Analysis */}
-              <div className="p-6 sm:p-8 rounded-3xl bg-blue-50/60 border border-blue-200/80">
-                <div className="flex items-center justify-between mb-4">
-                  <span className="text-xs font-bold uppercase tracking-wider text-blue-700">
-                    Clinical Differential Assessment
-                  </span>
-                  <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-600 text-white">
-                    Diagnostic Analysis Complete
-                  </span>
-                </div>
+              {/* Primary Assessment / Emergency Banner */}
+              {result.is_emergency ? (
+                <div className="p-6 sm:p-8 rounded-3xl bg-red-50/90 border-2 border-red-300 shadow-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                    <span className="text-xs font-bold uppercase tracking-wider text-red-700 flex items-center gap-1.5">
+                      <AlertCircle size={16} className="text-red-600" />
+                      Urgent Emergency Advisory
+                    </span>
+                    <span className="px-3 py-1 rounded-full text-xs font-bold bg-red-600 text-white shadow-sm">
+                      Immediate Action Recommended
+                    </span>
+                  </div>
 
-                <div className="text-slate-900 text-sm sm:text-base leading-relaxed whitespace-pre-line font-normal">
-                  {result.analysis?.replace(/\*\*/g, '').replace(/\*/g, '')}
-                </div>
-              </div>
+                  <div className="text-slate-900 text-sm sm:text-base leading-relaxed whitespace-pre-line font-medium mb-6">
+                    {result.analysis}
+                  </div>
 
-              {/* AI Doctor Spoken Audio Playback */}
-              {result.audio_url && (
+                  {/* Informational Helplines (Labeled, No auto-dial) */}
+                  <div className="pt-4 border-t border-red-200/80 flex flex-wrap items-center gap-3">
+                    <span className="text-xs font-semibold text-slate-700">Official Helplines:</span>
+                    <div className="px-3 py-1.5 rounded-xl bg-white border border-red-200 text-xs font-bold text-red-700 shadow-xs">
+                      National Emergency: <span className="text-red-900 text-sm">112</span>
+                    </div>
+                    {result.red_flag_category === 'self_harm' && (
+                      <div className="px-3 py-1.5 rounded-xl bg-white border border-red-200 text-xs font-bold text-red-700 shadow-xs">
+                        Tele-MANAS (Mental Health): <span className="text-red-900 text-sm">14416</span> (or 1800-89-14416)
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="p-6 sm:p-8 rounded-3xl bg-blue-50/60 border border-blue-200/80">
+                  <div className="flex items-center justify-between mb-4">
+                    <span className="text-xs font-bold uppercase tracking-wider text-blue-700">
+                      Clinical Differential Assessment
+                    </span>
+                    <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-blue-600 text-white">
+                      Diagnostic Analysis Complete
+                    </span>
+                  </div>
+
+                  <div className="text-slate-900 text-sm sm:text-base leading-relaxed whitespace-pre-line font-normal">
+                    {result.analysis?.replace(/\*\*/g, '').replace(/\*/g, '')}
+                  </div>
+                </div>
+              )}
+
+              {/* AI Doctor Spoken Audio Playback (Suppressed during emergencies) */}
+              {!result.is_emergency && result.audio_url && (
                 <div className="p-6 rounded-2xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row items-center justify-between gap-4">
                   <div className="flex items-center gap-3">
                     <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-md shadow-blue-500/20">
@@ -539,7 +572,7 @@ const ConsultationPage: React.FC = () => {
               <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-500 leading-relaxed flex items-start gap-2.5">
                 <ShieldCheck size={16} className="text-blue-600 flex-shrink-0 mt-0.5" />
                 <p>
-                  <strong>Clinical Notice:</strong> This analysis is intended for clinical education and triage support. For emergency symptoms such as chest compression or stroke signs, please seek immediate emergency care.
+                  <strong>Safety Notice:</strong> Medly is an AI Health Companion research prototype, not a medical device. It does not provide medical diagnoses, prescribe treatments, or recommend dosages. For life-threatening emergencies, contact emergency services (112) immediately.
                 </p>
               </div>
 

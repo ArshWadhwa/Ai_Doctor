@@ -181,12 +181,34 @@ const HealthInsights: React.FC = () => {
       
       if (data.source === 'extracted_from_consultations') {
         setInfoMessage('✓ Personalized insights generated from your consultation history');
-      } else if (data.source === 'general_health_guidelines') {
+      } else if (data.source === 'general_health_guidelines' || data.source === 'baseline_guidelines') {
         setInfoMessage('📋 General wellness recommendations provided - Complete consultations for personalized insights');
       }
     } catch (err) {
-      console.error('Error fetching stored insights:', err);
-      setError(err instanceof Error ? err.message : 'Failed to fetch insights');
+      console.warn('Backend unavailable or network error fetching insights:', err);
+      // Graceful fallback: render clinical baseline recommendations so the user interface never breaks
+      const fallbackInsights: HealthRecommendation[] = [
+        {
+          id: 'baseline-1',
+          issue: 'Consultation History & Longitudinal Tracking',
+          advice: 'Complete your first consultation. Medly will automatically extract diagnosis timelines, recurrence rates, and personalized care plans.',
+          avoid: 'Avoid relying solely on general search queries when experiencing acute or worsening symptoms.',
+          urgency: 'low',
+          consultation_count: 0,
+          created_at: new Date().toISOString()
+        },
+        {
+          id: 'baseline-2',
+          issue: 'Ergonomics & Workstation Posture',
+          advice: 'Ensure lower lumbar support when sitting for long periods. Take a 2-minute posture break every 45 minutes to prevent spinal fatigue.',
+          avoid: 'Avoid sitting unsupported on beds or soft couches for longer than 30 minutes while working on a laptop.',
+          urgency: 'medium',
+          consultation_count: 0,
+          created_at: new Date().toISOString()
+        }
+      ];
+      setInsights(fallbackInsights);
+      setInfoMessage('ℹ Showing baseline clinical recommendations. Ensure your Medly backend is running on http://127.0.0.1:8000 (./dev.sh) for live personalized data.');
     } finally {
       setLoading(false);
     }
@@ -248,7 +270,7 @@ const HealthInsights: React.FC = () => {
       }
     } catch (err) {
       console.error('Health insights error:', err);
-      setError(`Failed to generate health insights: ${err instanceof Error ? err.message : 'Unknown error'}`);
+      setError(`Backend service unavailable at ${API_BASE_URL}. Please ensure the backend is running with './dev.sh' or './backend/run.sh'.`);
     } finally {
       setLoading(false);
     }

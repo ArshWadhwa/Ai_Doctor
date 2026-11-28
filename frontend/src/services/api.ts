@@ -2,13 +2,16 @@ import axios from 'axios';
 
 // Smart API configuration that works both locally and in production
 const getApiBaseUrl = () => {
-  // Check if we're in development (localhost)
+  // Check if we're in development (localhost or local loopback)
   const isDevelopment = 
     window.location.hostname === 'localhost' || 
     window.location.hostname === '127.0.0.1' ||
+    window.location.hostname === '0.0.0.0' ||
+    window.location.hostname.endsWith('.local') ||
     window.location.hostname.includes('localhost');
   
-  const localApiUrl = 'http://localhost:8000';
+  const host = window.location.hostname === '127.0.0.1' ? '127.0.0.1' : 'localhost';
+  const localApiUrl = `http://${host}:8000`;
   const productionApiUrl = process.env.REACT_APP_API_BASE_URL || 'https://ai-doctor-tq5i.onrender.com';
   
   if (isDevelopment) {

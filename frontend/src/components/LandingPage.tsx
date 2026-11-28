@@ -183,16 +183,16 @@ const LandingPage: React.FC = () => {
             <div className="lg:col-span-8 max-w-2xl">
               <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-white/90 backdrop-blur-md text-blue-700 border border-blue-200/80 shadow-sm mb-4">
                 <Sparkles size={13} />
-                <span>AI-Powered Medical Consultation</span>
+                <span>AI Health Companion · Telegram-First & Safety Grounded</span>
               </div>
 
               <h1 className="text-4xl sm:text-5xl lg:text-[60px] font-bold text-slate-950 tracking-tight leading-[1.06] mb-4 drop-shadow-[0_2px_10px_rgba(255,255,255,0.8)]">
                 Introducing Medly <br />
-                <span className="text-slate-900 font-extrabold">Personalized Health AI</span>
+                <span className="text-slate-900 font-extrabold">Health & Habit Companion</span>
               </h1>
 
               <p className="text-base sm:text-lg text-slate-700 font-normal leading-relaxed max-w-xl bg-white/70 backdrop-blur-md p-3 rounded-2xl border border-white/60">
-                Get instant medical insights by describing your symptoms with your voice, typing your concerns, or uploading medical photos. Medly generates structured differential assessments, suggests ICD-10 codes, and plays back doctor audio guidance.
+                Natural-language reminders, official openFDA medication interaction checks, shorthand symptom journaling with honest statistics, and a deterministic emergency safety gate. Where code decides safety and the LLM only assists.
               </p>
             </div>
 
@@ -599,16 +599,32 @@ const LandingPage: React.FC = () => {
               <ShieldCheck size={26} />
             </div>
             <h2 className="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight">
-              Clinical Disclaimer & Safety Notice
+              Safety Architecture & Clinical Boundaries
             </h2>
             <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-              Medly provides preliminary symptom assessment, educational information, and ICD-10 suggestions. It is designed to assist you in preparing for a discussion with a healthcare provider and does not constitute a formal medical diagnosis or prescription.
+              Medly is a health logistics and habits research prototype. <strong>It is not a doctor.</strong> It never provides medical diagnoses, never calculates or recommends dosages, and never instructs you to start or discontinue prescription medication. Every medication interaction check is grounded strictly in official label text (openFDA), and red-flag acute symptoms trigger immediate deterministic emergency guidance before any LLM is called.
             </p>
             <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900 text-left flex items-start gap-3">
               <AlertTriangle size={18} className="text-amber-600 flex-shrink-0 mt-0.5" />
-              <p>
-                <strong>Emergency Warning:</strong> If you are experiencing sudden chest pain, severe shortness of breath, sudden weakness or numbness on one side of your body, severe bleeding, or loss of consciousness, please call emergency services immediately (911 or your local emergency number).
-              </p>
+              <div>
+                <p className="font-bold mb-1">
+                  Emergency Helplines (Informational Notice):
+                </p>
+                <p className="leading-relaxed">
+                  If you or someone nearby is experiencing acute chest pain, severe breathing difficulty, sudden weakness, stroke symptoms, poisoning, or severe trauma, seek emergency medical care immediately:
+                </p>
+                <div className="mt-2.5 flex flex-wrap gap-2 text-[11px] font-semibold">
+                  <span className="px-2.5 py-1 bg-white rounded-lg border border-amber-300 text-red-700">
+                    National Emergency: 112
+                  </span>
+                  <span className="px-2.5 py-1 bg-white rounded-lg border border-amber-300 text-blue-800">
+                    Tele-MANAS Mental Health: 14416
+                  </span>
+                  <span className="px-2.5 py-1 bg-white rounded-lg border border-amber-300 text-slate-700">
+                    US / Int'l Emergency: 911 / Local EMS
+                  </span>
+                </div>
+              </div>
             </div>
           </div>
         </section>
@@ -651,7 +667,7 @@ const LandingPage: React.FC = () => {
                 <span className="font-bold text-xl text-slate-900">Medly</span>
               </div>
               <p className="text-xs sm:text-sm text-slate-500 leading-relaxed max-w-sm">
-                AI medical doctor providing voice-guided symptom consultation, medical image inspection, ICD-10 diagnostic insights, and spoken audio responses.
+                AI health companion providing natural-language reminders, grounded medication checks (openFDA), symptom tracking with honest statistics, and rule-based safety gating.
               </p>
             </div>
 
@@ -668,7 +684,7 @@ const LandingPage: React.FC = () => {
             <div className="md:col-span-4">
               <h4 className="text-xs font-bold uppercase tracking-wider text-slate-900 mb-3">Health Notice</h4>
               <p className="text-xs text-slate-500 leading-relaxed p-3 bg-slate-50 rounded-xl border border-slate-200">
-                Medly is an artificial intelligence triage and educational support assistant. For medical treatment, prescriptions, or urgent care, always consult a licensed doctor or call emergency services.
+                Medly is a personal health companion and research prototype. It does not provide medical diagnoses, treatment plans, or drug dosages. Always consult a licensed healthcare professional for medical decisions.
               </p>
             </div>
           </div>

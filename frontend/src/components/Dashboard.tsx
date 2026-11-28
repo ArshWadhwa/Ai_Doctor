@@ -281,6 +281,54 @@ const Dashboard: React.FC = () => {
           </div>
         </section>
 
+        {/* Telegram Companion Sync Card (Spec v2) */}
+        <section className="w-full bg-gradient-to-r from-blue-900 via-indigo-900 to-slate-900 rounded-3xl p-6 sm:p-8 text-white shadow-xl relative overflow-hidden">
+          <div className="absolute right-0 top-0 bottom-0 w-1/3 bg-radial from-blue-500/20 to-transparent pointer-events-none" />
+          <div className="relative z-10 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-6">
+            <div className="max-w-2xl">
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-blue-500/20 text-blue-200 border border-blue-400/30 mb-3">
+                <Sparkles size={13} />
+                <span>Telegram Health & Habit Companion</span>
+              </div>
+              <h2 className="text-2xl font-bold tracking-tight text-white mb-2">
+                Connect Medly to Telegram (@MedlyHealthBot)
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed mb-4">
+                Chat naturally on Telegram to set reminders (e.g. <em>"remind me to take metformin after dinner"</em>), check drug interactions grounded in openFDA label text, log symptoms with honest statistics, and receive morning digests.
+              </p>
+              <div className="flex flex-wrap gap-2 text-xs">
+                <span className="px-3 py-1 bg-white/10 rounded-xl border border-white/15 text-slate-200">
+                  🔔 F1 Natural Reminders
+                </span>
+                <span className="px-3 py-1 bg-white/10 rounded-xl border border-white/15 text-slate-200">
+                  💊 F2 OpenFDA Med Check
+                </span>
+                <span className="px-3 py-1 bg-white/10 rounded-xl border border-white/15 text-slate-200">
+                  📊 F3 Shorthand Journal ($n \ge 10$)
+                </span>
+                <span className="px-3 py-1 bg-white/10 rounded-xl border border-white/15 text-slate-200">
+                  🛡️ Zero-LLM Emergency Gate
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row lg:flex-col gap-3 w-full lg:w-auto">
+              <a
+                href="https://t.me/MedlyHealthBot"
+                target="_blank"
+                rel="noreferrer"
+                className="px-6 py-3 bg-blue-500 hover:bg-blue-400 text-white rounded-2xl font-semibold text-xs sm:text-sm shadow-lg shadow-blue-500/30 active:scale-95 transition-all text-center flex items-center justify-center gap-2"
+              >
+                <span>Open in Telegram</span>
+                <ArrowRight size={16} />
+              </a>
+              <div className="px-4 py-2 bg-white/10 rounded-xl border border-white/15 text-[11px] text-slate-300 text-center font-mono">
+                Command: <code>/start link_user_{user?.id?.substring(0, 8) || 'guest'}</code>
+              </div>
+            </div>
+          </div>
+        </section>
+
         {/* Quick Launch Cards */}
         <section className="grid grid-cols-1 md:grid-cols-3 gap-6">
           <Link
