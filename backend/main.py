@@ -1344,6 +1344,33 @@ async def process_telegram_update(update: dict):
                     )
                     await edit_telegram_message(cb_chat, cb_msg_id, updated_card, reply_markup=empty_markup)
 
+            elif cb_data == "rem_stop_all_old":
+                await answer_telegram_callback(cb_id, text="Previous medication alerts stopped 🛑")
+                if supabase and supabase_initialized:
+                    try:
+                        u_res = supabase.table("users").select("id").eq("telegram_chat_id", str(cb_chat)).limit(1).execute()
+                        if u_res.data:
+                            supabase.table("reminders").update({"status": "completed"}).eq("user_id", u_res.data[0]["id"]).eq("status", "active").eq("kind", "recurring").execute()
+                    except Exception as err:
+                        logger.warning(f"Failed stopping old reminders: {err}")
+                if cb_msg_id:
+                    await edit_telegram_message(
+                        cb_chat,
+                        cb_msg_id,
+                        "🛑 Previous medication reminders stopped.\n\nJust ask me \"remind me of my new meds\" whenever you want alerts for your new prescription!",
+                        reply_markup=empty_markup,
+                    )
+
+            elif cb_data == "rem_keep_both":
+                await answer_telegram_callback(cb_id, text="Keeping existing reminders active ✅")
+                if cb_msg_id:
+                    await edit_telegram_message(
+                        cb_chat,
+                        cb_msg_id,
+                        "✅ Got it — keeping your existing reminders active alongside your new prescription.",
+                        reply_markup=empty_markup,
+                    )
+
             elif cb_data == "confirm_delete_all_data":
                 await answer_telegram_callback(cb_id, text="Deleting your data...")
                 clear_history(cb_chat)
@@ -1777,6 +1804,36 @@ async def save_pharmacy_record(payload: dict, authorization: Optional[str] = Hea
     inserted = supabase.table("pharmacy_records").insert(record_row).execute()
     saved = (inserted.data or [record_row])[0]
     saved["preview_url"] = _sign_bill_image(saved.get("image_path"), saved.get("image_data_url"))
+
+    # If user has Telegram linked and active recurring reminders from an older visit, ask whether to stop them
+    try:
+        u_res = supabase.table("users").select("telegram_chat_id").eq("id", user_id).limit(1).execute()
+        chat_id = u_res.data[0].get("telegram_chat_id") if u_res.data else None
+        if chat_id:
+            active_rems = (
+                supabase.table("reminders")
+                .select("id")
+                .eq("user_id", user_id)
+                .eq("status", "active")
+                .eq("kind", "recurring")
+                .execute()
+            )
+            count = len(active_rems.data or [])
+            if count > 0:
+                prompt_markup = {
+                    "inline_keyboard": [[
+                        {"text": "Stop Old Reminders 🛑", "callback_data": "rem_stop_all_old"},
+                        {"text": "Keep Both Active ✅", "callback_data": "rem_keep_both"},
+                    ]]
+                }
+                await send_telegram_reply(
+                    int(chat_id),
+                    f"📋 New prescription saved for {symptom}.\n\nYou still have {count} active medication reminder(s) from an earlier prescription. Should I stop those old alerts?",
+                    prompt_markup,
+                )
+    except Exception as notify_err:
+        logger.debug(f"Telegram new-bill check-in skipped: {notify_err}")
+
     return {"record": saved}
 
 

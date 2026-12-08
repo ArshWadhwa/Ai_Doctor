@@ -220,7 +220,10 @@ def semantic_search_records(
     broad_queries = {"meds", "medications", "medicines", "my meds", "my medications", "my medicines", "latest", "all", "history"}
     if clean_query.lower() in broad_queries and records:
         latest = [{**rec, "_source": "pharmacy"} for rec in records[:3]]
-        summaries = [format_record_summary(rec) for rec in latest]
+        summaries = []
+        for idx, rec in enumerate(latest):
+            prefix = "[MOST RECENT PRESCRIPTION] " if idx == 0 else f"[OLDER RECORD #{idx + 1}] "
+            summaries.append(prefix + format_record_summary(rec))
         return {
             "matched": True,
             "matches": latest,
