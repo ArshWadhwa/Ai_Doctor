@@ -1095,6 +1095,44 @@ async def api_validate_output(payload: dict):
         "sanitized_text": result.sanitized_text
     }
 
+_last_keepalive_toggle: Optional[datetime] = None
+
+
+def _toggle_supabase_keepalive(force: bool = False) -> Optional[bool]:
+    """Flip the single keepalive row (true <-> false) to register DB write activity."""
+    global _last_keepalive_toggle
+    if not supabase or not supabase_initialized:
+        return None
+    now = datetime.now(timezone.utc)
+    if not force and _last_keepalive_toggle and (now - _last_keepalive_toggle) < timedelta(hours=12):
+        return None
+    try:
+        res = supabase.table("keepalive").select("is_alive").eq("id", 1).limit(1).execute()
+        current = bool(res.data[0]["is_alive"]) if res.data else True
+        next_val = not current
+        supabase.table("keepalive").upsert({
+            "id": 1,
+            "is_alive": next_val,
+            "updated_at": now.isoformat(),
+        }).execute()
+        _last_keepalive_toggle = now
+        return next_val
+    except Exception as err:
+        logger.debug(f"Keepalive toggle skipped: {err}")
+        return None
+
+
+@app.api_route("/keepalive", methods=["GET", "POST"])
+async def keepalive_ping():
+    """Toggle the single Supabase keepalive row (true <-> false) to prevent inactivity pause."""
+    toggled = _toggle_supabase_keepalive(force=True)
+    return {
+        "status": "ok",
+        "is_alive": toggled,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 @app.api_route("/tick", methods=["GET", "POST"])
 async def cron_tick():
     """
@@ -1157,6 +1195,7 @@ async def cron_tick():
                     logger.warning(f"Failed dispatching due reminder {rem.get('id')}: {rem_err}")
         except Exception as e:
             logger.debug(f"Tick Supabase keepalive/queue check: {e}")
+        _toggle_supabase_keepalive(force=False)
 
     return {
         "status": "ok",

@@ -52,3 +52,16 @@ CREATE POLICY "Users can access own pharmacy bill files"
         bucket_id = 'pharmacy-bills'
         AND auth.uid()::text = (storage.foldername(name))[1]
     );
+
+-- Single-row keepalive table (service-role only) to prevent free-tier inactivity pause
+CREATE TABLE IF NOT EXISTS public.keepalive (
+    id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    is_alive BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.keepalive ENABLE ROW LEVEL SECURITY;
+
+INSERT INTO public.keepalive (id, is_alive)
+VALUES (1, TRUE)
+ON CONFLICT (id) DO NOTHING;

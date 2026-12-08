@@ -12,10 +12,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Ping Render Backend & Supabase
+      - name: Ping Render Backend & Toggle Supabase Keepalive
         run: |
-          echo "Pinging backend at https://ai-doctor-tq5i.onrender.com/tick..."
-          RESPONSE=$(curl -s -w "\nHTTP_STATUS:%{http_code}" https://ai-doctor-tq5i.onrender.com/tick)
+          echo "Pinging backend at https://ai-doctor-tq5i.onrender.com/keepalive..."
+          RESPONSE=$(curl -s -w "\nHTTP_STATUS:%{http_code}" https://ai-doctor-tq5i.onrender.com/keepalive)
           echo "$RESPONSE"
           if echo "$RESPONSE" | grep -q "HTTP_STATUS:200"; then
             echo "✅ Successfully pinged backend and refreshed Supabase activity!"
