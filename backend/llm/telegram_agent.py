@@ -86,19 +86,19 @@ AGENT_TOOLS = [
                         "description": "Clean description of the action or habit (e.g. 'Drink water', 'Take Metformin after dinner', 'Stretch shoulders'). Do NOT include time expressions like 'in 1 minute' or 'at 8 PM' here; pass those in delay_minutes or time_str."
                     },
                     "delay_minutes": {
-                        "type": "integer",
-                        "description": "Minutes from right now when the reminder should fire (e.g. 15 for 'in 15 minutes', 60 for 'in an hour')."
+                        "type": ["integer", "null"],
+                        "description": "Minutes from right now when the reminder should fire (e.g. 15 for 'in 15 minutes'). Leave null if time_str is provided."
                     },
                     "time_str": {
-                        "type": "string",
-                        "description": "Specific time of day if mentioned (e.g. '8:00 PM', '09:30 AM'). Optional if delay_minutes is provided."
+                        "type": ["string", "null"],
+                        "description": "Specific time of day if mentioned (e.g. '8:00 PM', '09:00 AM'). Leave null if delay_minutes is provided."
                     },
                     "recurring": {
-                        "type": "boolean",
+                        "type": ["boolean", "null"],
                         "description": "True if this should repeat daily (e.g. daily medication course reminders)."
                     },
                     "duration_days": {
-                        "type": "integer",
+                        "type": ["integer", "null"],
                         "description": "Number of days the prescription/course should run before auto-stopping (e.g. 5 for a 5-day course). Calculated from tablet count & frequency."
                     }
                 },
@@ -304,9 +304,12 @@ async def execute_agent_tool(
         # Persist to Supabase reminders table so /tick delivers even after Render restarts/sleeps
         persisted = False
         rrule_val = None
-        if recurring and duration_days and int(duration_days) > 0:
-            until_utc = target_utc + timedelta(days=int(duration_days) - 1, hours=1)
-            rrule_val = f"UNTIL={until_utc.isoformat()}"
+        if recurring:
+            if duration_days and int(duration_days) > 0:
+                until_utc = target_utc + timedelta(days=int(duration_days) - 1, hours=1)
+                rrule_val = f"FREQ=DAILY;UNTIL={until_utc.isoformat()}"
+            else:
+                rrule_val = "FREQ=DAILY"
 
         if supabase_client:
             try:
@@ -315,12 +318,9 @@ async def execute_agent_tool(
                     supabase_client.table("reminders").insert({
                         "user_id": u_res.data[0]["id"],
                         "title": title,
-                        "kind": "recurring" if recurring else "once",
                         "rrule": rrule_val,
-                        "scheduled_for": target_utc.isoformat(),
-                        "timezone": "Asia/Kolkata",
+                        "next_fire_at": target_utc.isoformat(),
                         "status": "active",
-                        "delivery_channel": "telegram",
                     }).execute()
                     persisted = True
             except Exception as err:
@@ -436,7 +436,7 @@ async def run_agent_turn(
                 tools=AGENT_TOOLS,
                 tool_choice="auto",
                 temperature=0.2,
-                max_tokens=600
+                max_tokens=1500
             )
             chosen_model = m
             break
@@ -449,6 +449,8 @@ async def run_agent_turn(
 
     # 4. Multi-step tool execution loop (allows chained calls e.g. search history -> schedule reminders)
     confirmed_doses = set()
+    scheduled_titles: List[str] = []
+    last_history_answer = ""
     final_text = ""
     current_resp = first_resp
 
@@ -485,12 +487,15 @@ async def run_agent_turn(
                 chat_id, t_name, t_args, dispatch_reminder_fn, supabase_client=supabase_client
             )
             if t_name == "search_my_medical_history":
+                last_history_answer = t_result.get("answer") or ""
                 for match in t_result.get("matches") or []:
                     for med in match.get("medicines") or []:
                         if isinstance(med, dict):
                             for field in (med.get("strength"), med.get("quantity")):
                                 if field:
                                     confirmed_doses.add(str(field).lower())
+            elif t_name == "schedule_reminder" and t_result.get("status") == "scheduled":
+                scheduled_titles.append(f"{t_result.get('title')} ({t_result.get('scheduled_for_ist')})")
             append_to_history(
                 chat_id,
                 "tool",
@@ -519,7 +524,7 @@ async def run_agent_turn(
                     tools=AGENT_TOOLS,
                     tool_choice="auto",
                     temperature=0.2,
-                    max_tokens=600
+                    max_tokens=1500
                 )
             else:
                 current_resp = client.chat.completions.create(
@@ -527,13 +532,20 @@ async def run_agent_turn(
                     model=chosen_model or "openai/gpt-oss-20b",
                     tool_choice="none",
                     temperature=0.2,
-                    max_tokens=600
+                    max_tokens=1500
                 )
                 final_text = current_resp.choices[0].message.content or ""
         except Exception as e:
             logger.error(f"Error on tool response synthesis: {e}")
-            final_text = "I've updated your reminders based on your saved medications! Let me know if you want to adjust any times."
             break
+
+    if not final_text.strip():
+        if scheduled_titles:
+            final_text = "⏰ Scheduled your medication reminders:\n• " + "\n• ".join(scheduled_titles)
+        elif last_history_answer:
+            final_text = last_history_answer
+        else:
+            final_text = "I've updated your health companion! How else can I help?"
 
     # 6. Pass output through deterministic safety validator
     val_ctx = ValidationContext(
@@ -546,7 +558,13 @@ async def run_agent_turn(
         verified_text = val_res.sanitized_text or final_text
     else:
         logger.warning(f"Validator filtered agent message: {val_res.rejection_reasons}")
-        if any("dose" in r.lower() for r in val_res.rejection_reasons):
+        if scheduled_titles:
+            verified_text = (
+                "⏰ Scheduled your medication reminders:\n• "
+                + "\n• ".join(scheduled_titles)
+                + "\n\nThey will automatically end once your course finishes, or tap 'Course Ended' on any alert."
+            )
+        elif any("dose" in r.lower() for r in val_res.rejection_reasons):
             import re
             sanitized = re.sub(
                 r"\(?\b(?:\d+(?:-\d+)?|\d+(?:\.\d+)?)\s*(?:mg|mcg|µg|ml|iu|tablets?|capsules?|pills?)\b\)?",

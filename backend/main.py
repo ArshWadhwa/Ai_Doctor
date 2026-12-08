@@ -1147,9 +1147,9 @@ async def cron_tick():
             now_iso = datetime.now(timezone.utc).isoformat()
             due_res = (
                 supabase.table("reminders")
-                .select("id, user_id, title, kind, rrule, scheduled_for")
+                .select("id, user_id, title, rrule, next_fire_at")
                 .eq("status", "active")
-                .lte("scheduled_for", now_iso)
+                .lte("next_fire_at", now_iso)
                 .limit(25)
                 .execute()
             )
@@ -1159,8 +1159,9 @@ async def cron_tick():
                     u_res = supabase.table("users").select("telegram_chat_id").eq("id", rem["user_id"]).limit(1).execute()
                     chat_id = u_res.data[0].get("telegram_chat_id") if u_res.data else None
                     next_fire_dt = datetime.now(timezone.utc) + timedelta(days=1)
-                    course_finished = False
                     rrule_str = str(rem.get("rrule") or "")
+                    is_recurring = "FREQ=DAILY" in rrule_str or "UNTIL=" in rrule_str
+                    course_finished = False
                     if "UNTIL=" in rrule_str:
                         try:
                             until_iso = rrule_str.split("UNTIL=", 1)[1].split(";", 1)[0].strip()
@@ -1171,15 +1172,15 @@ async def cron_tick():
                             pass
 
                     if chat_id:
-                        label = f"{rem['title']} (Final dose of your course 🎉)" if (rem.get("kind") == "recurring" and course_finished) else rem["title"]
+                        label = f"{rem['title']} (Final dose of your course 🎉)" if (is_recurring and course_finished) else rem["title"]
                         await dispatch_scheduled_reminder(int(chat_id), label, 0)
                         dispatched += 1
 
-                    if rem.get("kind") == "recurring" and not course_finished:
-                        supabase.table("reminders").update({"scheduled_for": next_fire_dt.isoformat()}).eq("id", rem["id"]).execute()
+                    if is_recurring and not course_finished:
+                        supabase.table("reminders").update({"next_fire_at": next_fire_dt.isoformat()}).eq("id", rem["id"]).execute()
                     else:
                         supabase.table("reminders").update({"status": "completed"}).eq("id", rem["id"]).execute()
-                        if chat_id and rem.get("kind") == "recurring" and course_finished:
+                        if chat_id and is_recurring and course_finished:
                             check_markup = {
                                 "inline_keyboard": [[
                                     {"text": "Yes, Course Ended ✅", "callback_data": "rem_course_ended"},
@@ -1330,10 +1331,10 @@ async def process_telegram_update(update: dict):
                         if u_res.data:
                             uid = u_res.data[0]["id"]
                             next_day = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
-                            rems = supabase.table("reminders").select("id, title").eq("user_id", uid).eq("kind", "recurring").execute()
+                            rems = supabase.table("reminders").select("id, title").eq("user_id", uid).execute()
                             for r in rems.data or []:
                                 if clean_title.lower() in (r.get("title") or "").lower() or (r.get("title") or "").lower() in clean_title.lower():
-                                    supabase.table("reminders").update({"status": "active", "scheduled_for": next_day}).eq("id", r["id"]).execute()
+                                    supabase.table("reminders").update({"status": "active", "next_fire_at": next_day}).eq("id", r["id"]).execute()
                     except Exception as err:
                         logger.warning(f"Failed extending reminder on callback: {err}")
                 if cb_msg_id:
@@ -1350,7 +1351,7 @@ async def process_telegram_update(update: dict):
                     try:
                         u_res = supabase.table("users").select("id").eq("telegram_chat_id", str(cb_chat)).limit(1).execute()
                         if u_res.data:
-                            supabase.table("reminders").update({"status": "completed"}).eq("user_id", u_res.data[0]["id"]).eq("status", "active").eq("kind", "recurring").execute()
+                            supabase.table("reminders").update({"status": "completed"}).eq("user_id", u_res.data[0]["id"]).eq("status", "active").execute()
                     except Exception as err:
                         logger.warning(f"Failed stopping old reminders: {err}")
                 if cb_msg_id:
@@ -1815,7 +1816,6 @@ async def save_pharmacy_record(payload: dict, authorization: Optional[str] = Hea
                 .select("id")
                 .eq("user_id", user_id)
                 .eq("status", "active")
-                .eq("kind", "recurring")
                 .execute()
             )
             count = len(active_rems.data or [])
