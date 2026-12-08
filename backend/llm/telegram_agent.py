@@ -20,6 +20,7 @@ from safety.validator import validate_output, ValidationContext
 from tools.meds import check_medication_interaction
 from tools.journal import parse_quick_journal_text
 from tools.reminders import resolve_reminder_timing
+from tools.pharmacy import semantic_search_records
 from llm.schemas import ReminderIntent
 
 load_dotenv()
@@ -34,10 +35,14 @@ MEDLY_SYSTEM_PROMPT = """You are Medly, an intelligent, empathetic, and caring p
 You talk like a knowledgeable, warm health concierge—never robotic, never stiff, and never using rigid hardcoded templates.
 
 Your Core Capabilities:
-1. Schedule Reminders: When the user asks to be reminded about a medication, drinking water, stretching, or routine, call the `schedule_reminder` tool. Extract clean activity names for the title (e.g. 'Drink water', 'Take Metformin', 'Stretch shoulders') without trailing time words (do not include phrases like 'in 1 minute' in the title; put timing in delay_minutes or time_str).
-2. Check Medications & Interactions: When the user asks about combining medicines or asks about a drug (e.g. "Can I take aspirin with ibuprofen?" or "What is Dolo?"), call the `check_drug_interaction` tool to fetch official grounded information, then explain the findings in clear, conversational language.
-3. Log Symptoms & Habits: When the user reports health logs (e.g. "headache 6/10", "slept only 4 hours", "drank 3 glasses of water"), call the `log_health_journal` tool.
-4. Health & Wellness Advice: Provide practical, empathetic self-care guidance (rest, hydration, posture, fever care). Always outline warning signs for when they should see a doctor.
+1. Search Personal Medical History: When the user asks what they took before, what a doctor prescribed last time, or asks about a past illness/bill (e.g. "last time I had a sore throat, what did I take?", "what did Dr. Sharma give me?"), ALWAYS call `search_my_medical_history`.
+   - STRICT RETRIEVAL RULE: You ONLY retrieve from their saved records. NEVER recommend or say "you should take...".
+   - Repeat the exact retrieved summary ("Last time (date), Dr. X prescribed A, B, C for this... If it's different or worse, see a doctor.")
+   - If nothing similar is found in their history, say so plainly and do NOT guess.
+2. Schedule Reminders: When the user asks to be reminded about a medication, drinking water, stretching, or routine, call the `schedule_reminder` tool. Extract clean activity names for the title (e.g. 'Drink water', 'Take Metformin', 'Stretch shoulders') without trailing time words (do not include phrases like 'in 1 minute' in the title; put timing in delay_minutes or time_str).
+3. Check Medications & Interactions: When the user asks about combining medicines or asks about a drug (e.g. "Can I take aspirin with ibuprofen?" or "What is Dolo?"), call the `check_drug_interaction` tool to fetch official grounded information, then explain the findings in clear, conversational language.
+4. Log Symptoms & Habits: When the user reports health logs (e.g. "headache 6/10", "slept only 4 hours", "drank 3 glasses of water"), call the `log_health_journal` tool.
+5. Health & Wellness Advice: Provide practical, empathetic self-care guidance (rest, hydration, posture, fever care). Always outline warning signs for when they should see a doctor.
 
 Safety & Clinical Rules (STRICT):
 - You are an AI companion, NOT a treating doctor.
@@ -48,6 +53,23 @@ Safety & Clinical Rules (STRICT):
 """
 
 AGENT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_my_medical_history",
+            "description": "Search the user's own saved pharmacy bills and consultation records semantically (e.g. 'throat pain' matches 'pharyngitis' or 'sore throat').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "The symptom, diagnosis, medicine, or doctor name the user is asking about."
+                    }
+                },
+                "required": ["query"]
+            }
+        }
+    },
     {
         "type": "function",
         "function": {
@@ -157,10 +179,57 @@ def sanitize_reminder_title(title: str) -> str:
     # Capitalize the first letter
     return (cleaned[0].upper() + cleaned[1:]) if cleaned else "Health Routine"
 
-async def execute_agent_tool(chat_id: int, tool_name: str, args: Dict[str, Any], dispatch_reminder_fn) -> Dict[str, Any]:
+async def execute_agent_tool(
+    chat_id: int,
+    tool_name: str,
+    args: Dict[str, Any],
+    dispatch_reminder_fn,
+    supabase_client=None,
+) -> Dict[str, Any]:
     """Execute autonomous agent tools in code"""
     logger.info(f"Agent executing tool '{tool_name}' with args {args} for chat {chat_id}")
-    
+
+    if tool_name == "search_my_medical_history":
+        query = (args.get("query") or "").strip()
+        if not supabase_client:
+            return {
+                "status": "unavailable",
+                "answer": "Medical history database is not connected right now."
+            }
+        try:
+            user_res = (
+                supabase_client.table("users")
+                .select("id")
+                .eq("telegram_chat_id", str(chat_id))
+                .limit(1)
+                .execute()
+            )
+            if not user_res.data:
+                return {
+                    "status": "unlinked",
+                    "answer": "Your Telegram chat is not linked to a Medly web account yet. Open your Medly Dashboard and click 'Open in Telegram App' (or send /start link_user_<your_id>) to connect your history."
+                }
+            user_id = user_res.data[0]["id"]
+            rec_res = (
+                supabase_client.table("pharmacy_records")
+                .select("id, bill_date, doctor_name, symptom_or_diagnosis, medicines, notes, pharmacy_name, created_at")
+                .eq("user_id", user_id)
+                .order("created_at", desc=True)
+                .limit(50)
+                .execute()
+            )
+            records = rec_res.data or []
+            search_res = semantic_search_records(records, query)
+            return {
+                "status": "found" if search_res["matched"] else "not_found",
+                "matched": search_res["matched"],
+                "answer": search_res["answer"],
+                "matches": search_res["matches"],
+            }
+        except Exception as err:
+            logger.error(f"History search error for chat {chat_id}: {err}")
+            return {"status": "error", "answer": "Could not search your saved history right now."}
+
     if tool_name == "schedule_reminder":
         raw_title = args.get("title", "Health Routine")
         title = sanitize_reminder_title(raw_title)
@@ -230,7 +299,8 @@ async def execute_agent_tool(chat_id: int, tool_name: str, args: Dict[str, Any],
 async def run_agent_turn(
     chat_id: int,
     user_message: str,
-    dispatch_reminder_fn=None
+    dispatch_reminder_fn=None,
+    supabase_client=None,
 ) -> str:
     """
     Execute one full agent turn with multi-turn memory and tool execution.
@@ -292,6 +362,7 @@ async def run_agent_turn(
     tool_calls = choice_msg.tool_calls
 
     # 4. Handle Tool Calls if agent decided to take actions
+    confirmed_doses = set()
     if tool_calls:
         # Append assistant tool call to history
         append_to_history(
@@ -316,11 +387,20 @@ async def run_agent_turn(
             except Exception:
                 t_args = {}
 
-            t_result = await execute_agent_tool(chat_id, t_name, t_args, dispatch_reminder_fn)
+            t_result = await execute_agent_tool(
+                chat_id, t_name, t_args, dispatch_reminder_fn, supabase_client=supabase_client
+            )
+            if t_name == "search_my_medical_history":
+                for match in t_result.get("matches") or []:
+                    for med in match.get("medicines") or []:
+                        if isinstance(med, dict):
+                            for field in (med.get("strength"), med.get("quantity")):
+                                if field:
+                                    confirmed_doses.add(str(field).lower())
             append_to_history(
                 chat_id,
                 "tool",
-                json.dumps(t_result),
+                json.dumps(t_result, default=str),
                 tool_call_id=tc.id,
                 name=t_name
             )
@@ -345,7 +425,12 @@ async def run_agent_turn(
         final_text = choice_msg.content or ""
 
     # 6. Pass output through deterministic safety validator
-    val_res = validate_output(final_text, ValidationContext(is_medication_query=False, has_valid_source_id=True))
+    val_ctx = ValidationContext(
+        is_medication_query=False,
+        has_valid_source_id=True,
+        user_confirmed_doses=confirmed_doses,
+    )
+    val_res = validate_output(final_text, val_ctx)
     if val_res.is_valid:
         verified_text = val_res.sanitized_text or final_text
     else:

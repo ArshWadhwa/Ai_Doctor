@@ -9,6 +9,7 @@ import Dashboard from './components/Dashboard';
 import ConsultationHistory from './components/ConsultationHistory';
 import HealthInsights from './components/HealthInsights';
 import Profile from './components/Profile';
+import PharmacyBills from './components/PharmacyBills';
 
 // Protected Route Component
 const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -73,6 +74,7 @@ function App() {
               } 
             />
             <Route path="/health-insights" element={<ProtectedRoute><HealthInsights /></ProtectedRoute>} />
+            <Route path="/bills" element={<ProtectedRoute><PharmacyBills /></ProtectedRoute>} />
             <Route path="/profile" element={<ProtectedRoute><Profile /></ProtectedRoute>} />
 
             <Route 

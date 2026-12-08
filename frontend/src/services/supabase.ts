@@ -4,7 +4,7 @@ export { supabase };
 // Authentication service
 export const authService = {
   // Sign up new user with dynamic origin redirect
-  async signUp(email: string, password: string, fullName: string) {
+  async signUp(email: string, password: string, fullName: string, consentedAt?: string) {
     const redirectUrl = `${window.location.origin}/dashboard`;
     const { data, error } = await supabase.auth.signUp({
       email,
@@ -13,6 +13,8 @@ export const authService = {
         emailRedirectTo: redirectUrl,
         data: {
           full_name: fullName,
+          consented_at: consentedAt || new Date().toISOString(),
+          privacy_version: 'v2',
         }
       }
     });

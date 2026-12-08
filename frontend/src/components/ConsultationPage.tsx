@@ -210,6 +210,12 @@ const ConsultationPage: React.FC = () => {
               <span className="absolute -bottom-1 left-0 right-0 h-0.5 bg-blue-600 rounded-full" />
             </Link>
             <Link 
+              to="/bills" 
+              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
+            >
+              Pharmacy Bills
+            </Link>
+            <Link 
               to="/health-insights" 
               className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
             >
@@ -220,6 +226,12 @@ const ConsultationPage: React.FC = () => {
               className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
             >
               History
+            </Link>
+            <Link 
+              to="/profile" 
+              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
+            >
+              Profile
             </Link>
           </nav>
 

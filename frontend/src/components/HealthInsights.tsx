@@ -383,6 +383,12 @@ const HealthInsights: React.FC = () => {
               Consultation
             </Link>
             <Link 
+              to="/bills" 
+              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
+            >
+              Pharmacy Bills
+            </Link>
+            <Link 
               to="/health-insights" 
               className="text-sm font-semibold text-blue-600 relative py-1"
             >

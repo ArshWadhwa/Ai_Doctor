@@ -22,6 +22,7 @@ const AuthPage: React.FC = () => {
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [emailSentTo, setEmailSentTo] = useState<string | null>(null);
+  const [consentChecked, setConsentChecked] = useState(false);
   
   const [formData, setFormData] = useState({
     email: '',
@@ -76,6 +77,10 @@ const AuthPage: React.FC = () => {
       }
       if (formData.password.length < 6) {
         setError('Password must be at least 6 characters');
+        return false;
+      }
+      if (!consentChecked) {
+        setError('Please review and accept the data storage & privacy consent');
         return false;
       }
     }
@@ -345,25 +350,52 @@ const AuthPage: React.FC = () => {
               </div>
 
               {!isLogin && (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Confirm Password
-                  </label>
-                  <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
-                      <Lock size={16} />
+                <>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      Confirm Password
+                    </label>
+                    <div className="relative">
+                      <div className="absolute inset-y-0 left-0 pl-3.5 flex items-center pointer-events-none text-slate-400">
+                        <Lock size={16} />
+                      </div>
+                      <input
+                        name="confirmPassword"
+                        type={showPassword ? 'text' : 'password'}
+                        required={!isLogin}
+                        value={formData.confirmPassword}
+                        onChange={handleInputChange}
+                        placeholder="••••••••"
+                        className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white transition-all"
+                      />
                     </div>
-                    <input
-                      name="confirmPassword"
-                      type={showPassword ? 'text' : 'password'}
-                      required={!isLogin}
-                      value={formData.confirmPassword}
-                      onChange={handleInputChange}
-                      placeholder="••••••••"
-                      className="w-full pl-10 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white transition-all"
-                    />
                   </div>
-                </div>
+
+                  {/* Explicit Privacy & Data Consent */}
+                  <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                      <ShieldCheck size={14} className="text-emerald-600" />
+                      <span>Data Storage & Privacy Consent</span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 leading-relaxed">
+                      Medly stores your uploaded pharmacy bills, doctor/symptom notes, and reminders encrypted at rest and isolated to your account only. You can delete all your data anytime from Profile or Telegram (<code className="text-slate-800">/delete_my_data</code>).
+                    </p>
+                    <label className="flex items-start gap-2.5 cursor-pointer pt-1">
+                      <input
+                        type="checkbox"
+                        checked={consentChecked}
+                        onChange={(e) => {
+                          setConsentChecked(e.target.checked);
+                          if (error) setError('');
+                        }}
+                        className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                      />
+                      <span className="text-xs text-slate-700 font-medium">
+                        I consent to storing my health records and bill photos privately on Medly.
+                      </span>
+                    </label>
+                  </div>
+                </>
               )}
 
               {/* Feedback Messages */}

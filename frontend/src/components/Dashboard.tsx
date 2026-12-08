@@ -17,7 +17,9 @@ import {
   Sparkles,
   ArrowRight,
   ShieldCheck,
-  ChevronRight
+  ChevronRight,
+  Send,
+  ExternalLink
 } from 'lucide-react';
 import { 
   consultationService, 
@@ -182,6 +184,12 @@ const Dashboard: React.FC = () => {
               New Consultation
             </Link>
             <Link 
+              to="/bills" 
+              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
+            >
+              Pharmacy Bills
+            </Link>
+            <Link 
               to="/health-insights" 
               className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
             >
@@ -251,6 +259,13 @@ const Dashboard: React.FC = () => {
 
             <div className="flex items-center gap-3">
               <Link
+                to="/bills"
+                className="px-5 py-3 bg-slate-100 hover:bg-slate-200 text-slate-900 rounded-2xl font-semibold text-xs sm:text-sm active:scale-95 transition-all flex items-center gap-2"
+              >
+                <FileText size={16} />
+                <span>Scan Pharmacy Bill</span>
+              </Link>
+              <Link
                 to="/consultation"
                 className="px-5 py-3 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl font-semibold text-xs sm:text-sm shadow-md shadow-blue-500/20 active:scale-95 transition-all flex items-center gap-2"
               >
@@ -282,48 +297,62 @@ const Dashboard: React.FC = () => {
         </section>
 
         {/* Telegram Companion Sync Card (Spec v2) */}
-        <section className="w-full bg-gradient-to-r from-blue-900 via-indigo-900 to-slate-900 rounded-3xl p-6 sm:p-8 text-white shadow-xl relative overflow-hidden">
-          <div className="absolute right-0 top-0 bottom-0 w-1/3 bg-radial from-blue-500/20 to-transparent pointer-events-none" />
+        <section className="w-full bg-white rounded-3xl border border-slate-200/90 shadow-md p-6 sm:p-8 relative overflow-hidden transition-all">
+          <div className="absolute top-0 right-0 w-96 h-96 bg-gradient-to-bl from-emerald-100/50 via-teal-50/25 to-transparent -mr-20 -mt-20 pointer-events-none rounded-full blur-2xl" />
+          
           <div className="relative z-10 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-6">
             <div className="max-w-2xl">
-              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-blue-500/20 text-blue-200 border border-blue-400/30 mb-3">
-                <Sparkles size={13} />
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200/80 mb-3 shadow-xs">
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                <Send size={12} className="text-emerald-700" />
                 <span>Telegram Health & Habit Companion</span>
               </div>
-              <h2 className="text-2xl font-bold tracking-tight text-white mb-2">
+              <h2 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-950 mb-2">
                 Connect Medly to Telegram (@MedlyHealthBot)
               </h2>
-              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed mb-4">
+              <p className="text-xs sm:text-sm text-slate-600 leading-relaxed mb-4">
                 Chat naturally on Telegram to set reminders (e.g. <em>"remind me to take metformin after dinner"</em>), check drug interactions grounded in openFDA label text, log symptoms with honest statistics, and receive morning digests.
               </p>
               <div className="flex flex-wrap gap-2 text-xs">
-                <span className="px-3 py-1 bg-white/10 rounded-xl border border-white/15 text-slate-200">
+                <span className="px-3 py-1 bg-slate-50 hover:bg-slate-100/80 rounded-xl border border-slate-200/80 text-slate-700 font-medium">
                   🔔 F1 Natural Reminders
                 </span>
-                <span className="px-3 py-1 bg-white/10 rounded-xl border border-white/15 text-slate-200">
+                <span className="px-3 py-1 bg-slate-50 hover:bg-slate-100/80 rounded-xl border border-slate-200/80 text-slate-700 font-medium">
                   💊 F2 OpenFDA Med Check
                 </span>
-                <span className="px-3 py-1 bg-white/10 rounded-xl border border-white/15 text-slate-200">
-                  📊 F3 Shorthand Journal ($n \ge 10$)
+                <span className="px-3 py-1 bg-slate-50 hover:bg-slate-100/80 rounded-xl border border-slate-200/80 text-slate-700 font-medium">
+                  📊 F3 Shorthand Journal
                 </span>
-                <span className="px-3 py-1 bg-white/10 rounded-xl border border-white/15 text-slate-200">
+                <span className="px-3 py-1 bg-slate-50 hover:bg-slate-100/80 rounded-xl border border-slate-200/80 text-slate-700 font-medium">
+                  📷 Multimodal Vision
+                </span>
+                <span className="px-3 py-1 bg-slate-50 hover:bg-slate-100/80 rounded-xl border border-slate-200/80 text-slate-700 font-medium">
                   🛡️ Zero-LLM Emergency Gate
                 </span>
               </div>
             </div>
 
-            <div className="flex flex-col sm:flex-row lg:flex-col gap-3 w-full lg:w-auto">
+            <div className="flex flex-col sm:flex-row lg:flex-col gap-2.5 w-full lg:w-auto">
               <a
-                href="https://t.me/MedlyHealthBot"
+                href={user?.id ? `https://t.me/MedlyHealthBot?start=link_user_${user.id}` : "https://t.me/MedlyHealthBot"}
                 target="_blank"
                 rel="noreferrer"
-                className="px-6 py-3 bg-blue-500 hover:bg-blue-400 text-white rounded-2xl font-semibold text-xs sm:text-sm shadow-lg shadow-blue-500/30 active:scale-95 transition-all text-center flex items-center justify-center gap-2"
+                className="px-6 py-3 bg-slate-950 hover:bg-slate-800 text-white rounded-2xl font-semibold text-xs sm:text-sm shadow-md shadow-slate-950/15 active:scale-95 transition-all text-center flex items-center justify-center gap-2 group"
               >
-                <span>Open in Telegram</span>
-                <ArrowRight size={16} />
+                <span>Open in Telegram App</span>
+                <ArrowRight size={16} className="group-hover:translate-x-0.5 transition-transform" />
               </a>
-              <div className="px-4 py-2 bg-white/10 rounded-xl border border-white/15 text-[11px] text-slate-300 text-center font-mono">
-                Command: <code>/start link_user_{user?.id?.substring(0, 8) || 'guest'}</code>
+              <a
+                href="https://web.telegram.org/k/#@MedlyHealthBot"
+                target="_blank"
+                rel="noreferrer"
+                className="px-6 py-2.5 bg-slate-100 hover:bg-slate-200/70 text-slate-800 rounded-2xl font-semibold text-xs border border-slate-200/90 transition-all text-center flex items-center justify-center gap-1.5"
+              >
+                <span>Open in Telegram Web (Browser)</span>
+                <ExternalLink size={13} className="text-slate-500" />
+              </a>
+              <div className="px-4 py-2 bg-slate-50 rounded-xl border border-slate-200/80 text-[11px] text-slate-600 text-center font-mono">
+                Command: <code className="text-slate-900 font-semibold">/start link_user_{user?.id?.substring(0, 8) || 'guest'}</code>
               </div>
             </div>
           </div>

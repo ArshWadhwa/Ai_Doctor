@@ -81,6 +81,7 @@ from tools.meds import check_medication_interaction, resolve_drug_name
 from tools.journal import parse_quick_journal_text, compute_honest_journal_statistics
 from tools.digest import build_morning_digest
 from tools.commands import handle_timezone_command, format_export_data, HELP_TEXT, PRIVACY_TEXT
+from tools.pharmacy import extract_bill_data, semantic_search_records, delete_all_user_data
 from scheduler.callbacks import sign_callback_payload, verify_callback_payload
 from scheduler.tick import evaluate_due_reminder, apply_snooze_action
 from llm.telegram_agent import run_agent_turn, clear_history
@@ -1207,6 +1208,30 @@ async def process_telegram_update(update: dict):
                         f"No worries at all—consistency is a journey! We'll catch the next routine. 💪"
                     )
                     await edit_telegram_message(cb_chat, cb_msg_id, updated_card, reply_markup=empty_markup)
+
+            elif cb_data == "confirm_delete_all_data":
+                await answer_telegram_callback(cb_id, text="Deleting your data...")
+                clear_history(cb_chat)
+                deleted = False
+                if supabase and supabase_initialized:
+                    u_res = supabase.table("users").select("id").eq("telegram_chat_id", str(cb_chat)).limit(1).execute()
+                    if u_res.data:
+                        delete_all_user_data(supabase, u_res.data[0]["id"])
+                        deleted = True
+                status_text = (
+                    "🗑️ All your Medly records, pharmacy bills, reminders, and chat history have been permanently deleted."
+                    if deleted else
+                    "🗑️ Your Telegram chat history has been cleared. No linked web account records were found."
+                )
+                if cb_msg_id:
+                    await edit_telegram_message(cb_chat, cb_msg_id, status_text, reply_markup=empty_markup)
+                else:
+                    await send_telegram_reply(cb_chat, status_text)
+
+            elif cb_data == "cancel_delete_all_data":
+                await answer_telegram_callback(cb_id, text="Cancelled")
+                if cb_msg_id:
+                    await edit_telegram_message(cb_chat, cb_msg_id, "Deletion cancelled. Your records are untouched.", reply_markup=empty_markup)
         return
 
     message = update.get("message") or update.get("edited_message") or {}
@@ -1245,18 +1270,28 @@ async def process_telegram_update(update: dict):
             clear_history(chat_id)
             # Check for account linking token: /start link_user_<uuid>
             if len(parts) > 1 and parts[1].startswith("link_user_"):
-                uid = parts[1].replace("link_user_", "")
-                if supabase and supabase_initialized:
+                uid = parts[1].replace("link_user_", "").strip()
+                if supabase and supabase_initialized and is_valid_uuid(uid):
                     try:
-                        supabase.table("users").upsert({
-                            "id": uid,
-                            "telegram_chat_id": str(chat_id),
-                            "timezone": "Asia/Kolkata"
-                        }).execute()
-                        link_msg = "🎉 Medly Account Linked! Your Telegram chat is now synchronized with your web health dashboard. Reminders and morning digests will arrive here."
+                        # Free this chat_id from any previously linked account first (UNIQUE constraint)
+                        supabase.table("users").update({"telegram_chat_id": None}).eq("telegram_chat_id", str(chat_id)).execute()
+                        existing = supabase.table("users").select("id").eq("id", uid).limit(1).execute()
+                        if existing.data:
+                            supabase.table("users").update({
+                                "telegram_chat_id": str(chat_id),
+                                "telegram_notifications_enabled": True,
+                            }).eq("id", uid).execute()
+                        else:
+                            supabase.table("users").insert({
+                                "id": uid,
+                                "email": f"{uid}@medly.local",
+                                "telegram_chat_id": str(chat_id),
+                                "telegram_notifications_enabled": True,
+                            }).execute()
+                        link_msg = "🎉 Medly Account Linked! Your Telegram chat is now synchronized with your web health dashboard and pharmacy history."
                     except Exception as e:
                         logger.error(f"Failed to link Supabase user {uid}: {e}")
-                        link_msg = f"✅ Telegram registered with chat ID: {chat_id}. Welcome to Medly Companion!"
+                        link_msg = f"⚠️ Could not link account automatically ({e}). Please try again from your Dashboard."
                 else:
                     link_msg = f"✅ Telegram registered (Chat ID: {chat_id}) with Medly Companion. Welcome!"
                 await send_telegram_reply(chat_id, link_msg)
@@ -1274,11 +1309,28 @@ async def process_telegram_update(update: dict):
             tz_res = handle_timezone_command(text)
             await send_telegram_reply(chat_id, tz_res["message"])
             return
+        elif cmd == "/clear":
+            clear_history(chat_id)
+            await send_telegram_reply(chat_id, "Conversation memory cleared.")
+            return
+        elif cmd == "/delete_my_data":
+            confirm_markup = {
+                "inline_keyboard": [[
+                    {"text": "Confirm Delete All Data", "callback_data": "confirm_delete_all_data"},
+                    {"text": "Cancel", "callback_data": "cancel_delete_all_data"}
+                ]]
+            }
+            await send_telegram_reply(
+                chat_id,
+                "⚠️ This will permanently delete all your saved pharmacy bills, consultations, reminders, and chat history. Are you sure?",
+                confirm_markup
+            )
+            return
 
-    # 3. AUTONOMOUS AGENT TURN (Contextual memory, natural conversation & autonomous tools)
+    # 4. AUTONOMOUS AGENT TURN (Contextual memory, natural conversation & autonomous tools)
     reply_markup = None
     try:
-        reply_text = await run_agent_turn(chat_id, text, dispatch_scheduled_reminder)
+        reply_text = await run_agent_turn(chat_id, text, dispatch_scheduled_reminder, supabase_client=supabase)
     except Exception as e:
         logger.error(f"Error in telegram agent turn: {e}")
         # Graceful fallback to router if agent encounters unexpected API issue
@@ -1373,6 +1425,246 @@ async def api_verify_callback(payload: dict):
         "reminder_id": rem_id,
         "action": action
     }
+
+# -------------------------
+# Pharmacy Bills, Context & Privacy Controls
+# -------------------------
+def _require_user(authorization: Optional[str]) -> tuple[str, Optional[str]]:
+    """Verify Supabase JWT from Authorization header and return (user_id, email)."""
+    if not supabase or not supabase_initialized:
+        raise HTTPException(status_code=503, detail="Database is not configured")
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Missing authentication token")
+
+    token = authorization.replace("Bearer ", "", 1).strip()
+    try:
+        user_resp = supabase.auth.get_user(token)
+        user_obj = getattr(user_resp, "user", None)
+        if not user_obj or not getattr(user_obj, "id", None):
+            raise HTTPException(status_code=401, detail="Invalid or expired session")
+        return str(user_obj.id), getattr(user_obj, "email", None)
+    except HTTPException:
+        raise
+    except Exception as err:
+        logger.warning(f"Auth token verification failed: {err}")
+        raise HTTPException(status_code=401, detail="Invalid or expired session")
+
+
+def _require_user_id(authorization: Optional[str]) -> str:
+    user_id, _ = _require_user(authorization)
+    return user_id
+
+
+def _sign_bill_image(image_path: Optional[str], fallback_url: Optional[str] = None) -> Optional[str]:
+    if image_path and supabase and supabase_initialized:
+        try:
+            signed = supabase.storage.from_("pharmacy-bills").create_signed_url(image_path, 3600)
+            if isinstance(signed, dict):
+                return signed.get("signedURL") or signed.get("signedUrl") or fallback_url
+        except Exception as err:
+            logger.debug(f"Could not sign bill image {image_path}: {err}")
+    return fallback_url
+
+
+@app.post("/api/pharmacy/scan")
+async def scan_pharmacy_bill(
+    image: UploadFile = File(...),
+    authorization: Optional[str] = Header(None),
+):
+    """Run OCR + structured JSON extraction on an uploaded pharmacy bill image."""
+    user_id = _require_user_id(authorization)
+
+    if image.content_type and image.content_type not in ALLOWED_IMAGE_TYPES:
+        raise HTTPException(status_code=400, detail="Only JPEG, PNG, or WebP images are supported")
+
+    raw_bytes = await image.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Empty image uploaded")
+    if len(raw_bytes) > MAX_IMAGE_SIZE_BYTES:
+        raise HTTPException(status_code=400, detail="Image exceeds 10 MB limit")
+
+    # Resize large phone photos for fast, reliable OCR while keeping original bytes for storage
+    ocr_encoded = base64.b64encode(raw_bytes).decode("utf-8")
+    try:
+        import io
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            img.thumbnail((1600, 1600))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=88)
+            ocr_encoded = base64.b64encode(buf.getvalue()).decode("utf-8")
+    except Exception as img_err:
+        logger.debug(f"Using original image bytes for OCR: {img_err}")
+
+    encoded = base64.b64encode(raw_bytes).decode("utf-8")
+    parsed = extract_bill_data(ocr_encoded)
+
+    ext = "jpg"
+    if image.content_type == "image/png":
+        ext = "png"
+    elif image.content_type == "image/webp":
+        ext = "webp"
+
+    image_path = f"{user_id}/{uuid.uuid4().hex}.{ext}"
+    stored_path = None
+    preview_url = None
+    image_data_url = None
+
+    try:
+        supabase.storage.from_("pharmacy-bills").upload(
+            path=image_path,
+            file=raw_bytes,
+            file_options={"content-type": image.content_type or "image/jpeg"},
+        )
+        stored_path = image_path
+        preview_url = _sign_bill_image(stored_path)
+    except Exception as storage_err:
+        logger.warning(f"Storage upload fallback to data URL for {user_id}: {storage_err}")
+        mime = image.content_type or "image/jpeg"
+        image_data_url = f"data:{mime};base64,{encoded}"
+        preview_url = image_data_url
+
+    return {
+        "pharmacy_name": parsed.get("pharmacy_name"),
+        "bill_date": parsed.get("bill_date"),
+        "doctor_name": parsed.get("doctor_name"),
+        "symptom_or_diagnosis": parsed.get("symptom_or_diagnosis"),
+        "notes": parsed.get("notes"),
+        "medicines": parsed.get("medicines", []),
+        "raw_ocr_text": parsed.get("raw_ocr_text", ""),
+        "image_path": stored_path,
+        "image_data_url": image_data_url,
+        "preview_url": preview_url,
+    }
+
+
+@app.get("/api/pharmacy/records")
+async def list_pharmacy_records(authorization: Optional[str] = Header(None)):
+    """Fetch only the authenticated user's pharmacy & consultation records."""
+    user_id = _require_user_id(authorization)
+    res = (
+        supabase.table("pharmacy_records")
+        .select("*")
+        .eq("user_id", user_id)
+        .order("bill_date", desc=True)
+        .order("created_at", desc=True)
+        .execute()
+    )
+    records = res.data or []
+    for rec in records:
+        rec["preview_url"] = _sign_bill_image(rec.get("image_path"), rec.get("image_data_url"))
+    return {"records": records}
+
+
+@app.post("/api/pharmacy/records")
+async def save_pharmacy_record(payload: dict, authorization: Optional[str] = Header(None)):
+    """Save user-confirmed medicines, original image reference, and consultation context."""
+    user_id, user_email = _require_user(authorization)
+
+    symptom = (payload.get("symptom_or_diagnosis") or "").strip()
+    if not symptom:
+        raise HTTPException(status_code=400, detail="Symptom or diagnosis is required")
+
+    raw_meds = payload.get("medicines") or []
+    cleaned_meds = []
+    for m in raw_meds:
+        if not isinstance(m, dict):
+            continue
+        name = str(m.get("name") or "").strip()
+        if not name:
+            continue
+        cleaned_meds.append({
+            "name": name,
+            "strength": str(m.get("strength") or "").strip(),
+            "quantity": str(m.get("quantity") or "").strip(),
+        })
+
+    # Ensure user row exists without violating NOT NULL email constraint
+    existing_user = supabase.table("users").select("id").eq("id", user_id).limit(1).execute()
+    if not existing_user.data:
+        supabase.table("users").insert({
+            "id": user_id,
+            "email": user_email or f"{user_id}@medly.local",
+        }).execute()
+
+    bill_date = (payload.get("bill_date") or "").strip() or None
+    record_row = {
+        "user_id": user_id,
+        "doctor_name": (payload.get("doctor_name") or "").strip() or None,
+        "symptom_or_diagnosis": symptom,
+        "notes": (payload.get("notes") or "").strip() or None,
+        "pharmacy_name": (payload.get("pharmacy_name") or "").strip() or None,
+        "bill_date": bill_date,
+        "medicines": cleaned_meds,
+        "image_path": payload.get("image_path") or None,
+        "image_data_url": payload.get("image_data_url") or None,
+    }
+
+    inserted = supabase.table("pharmacy_records").insert(record_row).execute()
+    saved = (inserted.data or [record_row])[0]
+    saved["preview_url"] = _sign_bill_image(saved.get("image_path"), saved.get("image_data_url"))
+    return {"record": saved}
+
+
+@app.delete("/api/pharmacy/records/{record_id}")
+async def delete_pharmacy_record(record_id: str, authorization: Optional[str] = Header(None)):
+    """Delete a single pharmacy record owned by the authenticated user."""
+    user_id = _require_user_id(authorization)
+    if not is_valid_uuid(record_id):
+        raise HTTPException(status_code=400, detail="Invalid record ID")
+
+    existing = (
+        supabase.table("pharmacy_records")
+        .select("id, image_path")
+        .eq("id", record_id)
+        .eq("user_id", user_id)
+        .limit(1)
+        .execute()
+    )
+    if not existing.data:
+        raise HTTPException(status_code=404, detail="Record not found")
+
+    img_path = existing.data[0].get("image_path")
+    if img_path:
+        try:
+            supabase.storage.from_("pharmacy-bills").remove([img_path])
+        except Exception as err:
+            logger.debug(f"Could not delete storage file {img_path}: {err}")
+
+    supabase.table("pharmacy_records").delete().eq("id", record_id).eq("user_id", user_id).execute()
+    return {"deleted": True, "id": record_id}
+
+
+@app.post("/api/pharmacy/search")
+async def search_pharmacy_history(payload: dict, authorization: Optional[str] = Header(None)):
+    """Semantic search across the authenticated user's own pharmacy & consultation records."""
+    user_id = _require_user_id(authorization)
+    query = (payload.get("query") or "").strip()
+    res = (
+        supabase.table("pharmacy_records")
+        .select("*")
+        .eq("user_id", user_id)
+        .order("bill_date", desc=True)
+        .order("created_at", desc=True)
+        .limit(50)
+        .execute()
+    )
+    records = res.data or []
+    result = semantic_search_records(records, query)
+    for rec in result.get("matches") or []:
+        rec["preview_url"] = _sign_bill_image(rec.get("image_path"), rec.get("image_data_url"))
+    return result
+
+
+@app.delete("/api/user/data")
+async def erase_user_data(authorization: Optional[str] = Header(None)):
+    """Permanently delete all records and uploaded bill images for the authenticated user."""
+    user_id = _require_user_id(authorization)
+    result = delete_all_user_data(supabase, user_id)
+    if not result.get("deleted"):
+        raise HTTPException(status_code=500, detail=result.get("error", "Failed to delete user data"))
+    return result
 
 if __name__ == "__main__":
     import uvicorn

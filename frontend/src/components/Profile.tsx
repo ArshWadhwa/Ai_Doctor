@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { supabase } from '../services/database';
+import { pharmacyService } from '../services/api';
 import { AsklepiosCross } from './BrandElements';
 import { 
   User, 
@@ -12,12 +13,16 @@ import {
   Save, 
   Loader, 
   CheckCircle2, 
-  AlertCircle 
+  AlertCircle,
+  Trash2
 } from 'lucide-react';
 
 const Profile: React.FC = () => {
-  const { user } = useAuth();
+  const { user, signOut } = useAuth();
+  const navigate = useNavigate();
   const [loading, setLoading] = useState(false);
+  const [deletingAll, setDeletingAll] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   
   const [firstName, setFirstName] = useState('');
@@ -129,6 +134,12 @@ const Profile: React.FC = () => {
               Consultation
             </Link>
             <Link 
+              to="/bills" 
+              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
+            >
+              Pharmacy Bills
+            </Link>
+            <Link 
               to="/health-insights" 
               className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
             >
@@ -238,7 +249,7 @@ const Profile: React.FC = () => {
         </div>
 
         {/* Save Button */}
-        <div className="flex justify-end pb-8">
+        <div className="flex justify-end">
           <button
             onClick={handleSaveProfile}
             disabled={loading}
@@ -247,6 +258,57 @@ const Profile: React.FC = () => {
             {loading ? <Loader size={16} className="animate-spin" /> : <Save size={16} />}
             <span>{loading ? 'Saving Changes...' : 'Save Profile Changes'}</span>
           </button>
+        </div>
+
+        {/* Danger Zone: Delete All My Data */}
+        <div className="bg-white rounded-3xl border border-red-200/80 shadow-sm p-6 sm:p-8 mb-8 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div>
+              <h2 className="text-base font-bold text-red-700">Delete All My Data</h2>
+              <p className="text-xs text-slate-600 mt-1">
+                Permanently erase all your uploaded pharmacy bills, consultation records, reminders, and Telegram link. You can also run <code className="text-slate-800">/delete_my_data</code> in Telegram.
+              </p>
+            </div>
+            {!confirmDeleteOpen ? (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteOpen(true)}
+                className="px-5 py-2.5 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-xl text-xs font-semibold flex items-center gap-2 self-start sm:self-auto"
+              >
+                <Trash2 size={14} />
+                <span>Delete All My Data</span>
+              </button>
+            ) : (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteOpen(false)}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingAll}
+                  onClick={async () => {
+                    setDeletingAll(true);
+                    try {
+                      await pharmacyService.deleteAllUserData();
+                      await signOut();
+                      navigate('/');
+                    } catch (err) {
+                      setMessage({ type: 'error', text: 'Failed to delete all user data. Please try again.' });
+                      setDeletingAll(false);
+                    }
+                  }}
+                  className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {deletingAll ? <Loader size={13} className="animate-spin" /> : <Trash2 size={13} />}
+                  <span>{deletingAll ? 'Deleting...' : 'Confirm Permanent Delete'}</span>
+                </button>
+              </div>
+            )}
+          </div>
         </div>
 
       </div>

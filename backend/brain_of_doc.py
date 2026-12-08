@@ -21,11 +21,10 @@ TEXT_MODELS = [
     "liquid/lfm-3-1.7b:free"
 ]
 
-# Vision models for OpenRouter fallback
+# Vision models for OpenRouter
 VISION_MODELS = [
-    "openrouter/free",
     "nvidia/nemotron-3.5-super-vl:free",
-    "inclusionai/ling-3.2-flash:free"
+    "openrouter/free",
 ]
 
 _groq_client = None
@@ -62,15 +61,13 @@ def encode_image(image_path: str) -> str:
 
 def analyze_image_with_query(query: str, model: str = None, encoded_image: str = "") -> str:
     """
-    Analyze image with clinical query.
-    Attempts Groq first (if available), then falls back to OpenRouter multimodal models.
+    Analyze image with clinical query using OpenRouter multimodal vision models
+    (or Groq if an explicit supported Groq vision model is provided).
     """
-    # 1. Try Groq if client is available
+    # 1. Try Groq only if an explicit non-decommissioned Groq vision model is passed
     groq_client = get_groq_client()
-    if groq_client:
+    if groq_client and model and "llama-3.2-11b-vision" not in model and "llama-4" not in model:
         try:
-            # Use Groq's supported vision model or specified model
-            groq_model = "llama-3.2-11b-vision-preview" if not model or "llama-4" in model else model
             messages = [
                 {
                     "role": "user",
@@ -87,8 +84,8 @@ def analyze_image_with_query(query: str, model: str = None, encoded_image: str =
             ]
             chat_completion = groq_client.chat.completions.create(
                 messages=messages,
-                model=groq_model,
-                timeout=25.0
+                model=model,
+                timeout=30.0
             )
             content = chat_completion.choices[0].message.content
             if content and content.strip():
@@ -96,7 +93,7 @@ def analyze_image_with_query(query: str, model: str = None, encoded_image: str =
         except Exception as groq_err:
             logger.warning(f"Groq vision analysis failed ({groq_err}), switching to OpenRouter vision fallback...")
 
-    # 2. Fallback to OpenRouter Vision models
+    # 2. OpenRouter Vision models
     if OPENROUTER_API_KEY:
         headers = {
             "Authorization": f"Bearer {OPENROUTER_API_KEY}",
@@ -125,7 +122,7 @@ def analyze_image_with_query(query: str, model: str = None, encoded_image: str =
                     "https://openrouter.ai/api/v1/chat/completions",
                     headers=headers,
                     json=payload,
-                    timeout=25
+                    timeout=40
                 )
                 if response.status_code == 200:
                     result = response.json()
@@ -137,6 +134,7 @@ def analyze_image_with_query(query: str, model: str = None, encoded_image: str =
             except Exception as e:
                 logger.warning(f"Error querying OpenRouter vision model {v_model}: {e}")
                 continue
+    return ""
 
 def clean_medical_text(text: str) -> str:
     """Remove all asterisks (* or **) and markdown bold markers from text"""
