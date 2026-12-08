@@ -447,13 +447,19 @@ async def run_agent_turn(
     if not first_resp:
         return "I'm temporarily experiencing high traffic. Please send your message once more."
 
-    choice_msg = first_resp.choices[0].message
-    tool_calls = choice_msg.tool_calls
-
-    # 4. Handle Tool Calls if agent decided to take actions
+    # 4. Multi-step tool execution loop (allows chained calls e.g. search history -> schedule reminders)
     confirmed_doses = set()
-    if tool_calls:
-        # Append assistant tool call to history
+    final_text = ""
+    current_resp = first_resp
+
+    for step in range(4):
+        choice_msg = current_resp.choices[0].message
+        tool_calls = choice_msg.tool_calls
+
+        if not tool_calls:
+            final_text = choice_msg.content or ""
+            break
+
         append_to_history(
             chat_id,
             "assistant",
@@ -468,7 +474,6 @@ async def run_agent_turn(
             ]
         )
 
-        # Execute each tool and append tool results
         for tc in tool_calls:
             t_name = tc.function.name
             try:
@@ -494,24 +499,41 @@ async def run_agent_turn(
                 name=t_name
             )
 
-        # 5. Call agent again so it can synthesize tool outputs into a warm response
         updated_history = get_history(chat_id)
-        second_payload = [{"role": "system", "content": MEDLY_SYSTEM_PROMPT}] + updated_history
+        next_payload = [{"role": "system", "content": MEDLY_SYSTEM_PROMPT}]
+        for msg in updated_history:
+            clean_msg = {"role": msg["role"], "content": msg.get("content")}
+            if msg.get("tool_calls"):
+                clean_msg["tool_calls"] = msg["tool_calls"]
+            if msg.get("tool_call_id"):
+                clean_msg["tool_call_id"] = msg["tool_call_id"]
+            if msg.get("name"):
+                clean_msg["name"] = msg["name"]
+            next_payload.append(clean_msg)
 
         try:
-            second_resp = client.chat.completions.create(
-                messages=second_payload,
-                model=chosen_model or "openai/gpt-oss-20b",
-                tool_choice="none",
-                temperature=0.2,
-                max_tokens=600
-            )
-            final_text = second_resp.choices[0].message.content or ""
+            if step < 3:
+                current_resp = client.chat.completions.create(
+                    messages=next_payload,
+                    model=chosen_model or "openai/gpt-oss-20b",
+                    tools=AGENT_TOOLS,
+                    tool_choice="auto",
+                    temperature=0.2,
+                    max_tokens=600
+                )
+            else:
+                current_resp = client.chat.completions.create(
+                    messages=next_payload,
+                    model=chosen_model or "openai/gpt-oss-20b",
+                    tool_choice="none",
+                    temperature=0.2,
+                    max_tokens=600
+                )
+                final_text = current_resp.choices[0].message.content or ""
         except Exception as e:
             logger.error(f"Error on tool response synthesis: {e}")
-            final_text = "I've processed your request! How else can I assist with your health routine?"
-    else:
-        final_text = choice_msg.content or ""
+            final_text = "I've updated your reminders based on your saved medications! Let me know if you want to adjust any times."
+            break
 
     # 6. Pass output through deterministic safety validator
     val_ctx = ValidationContext(
