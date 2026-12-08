@@ -125,7 +125,17 @@ def extract_bill_data(encoded_image: str) -> Dict[str, Any]:
 
 
 def format_record_summary(record: Dict[str, Any]) -> str:
-    """Format a single confirmed record into a strict retrieval-only response."""
+    """Format a single confirmed record (pharmacy bill or web consultation) into a strict retrieval-only response."""
+    if record.get("_source") == "consultation":
+        date_label = str(record.get("created_at") or "")[:10] or "an earlier session"
+        complaint = (record.get("transcription") or "your symptoms").strip()
+        analysis = (record.get("analysis") or "").strip()
+        snippet = analysis[:280].rstrip() + ("..." if len(analysis) > 280 else "")
+        line = f"On {date_label} (Medly web consultation), you consulted about: \"{complaint}\"."
+        if snippet:
+            line += f"\nSummary from that session: {snippet}"
+        return line
+
     date_label = record.get("bill_date") or (str(record.get("created_at") or "")[:10]) or "an earlier visit"
     doctor = (record.get("doctor_name") or "").strip()
     symptom = (record.get("symptom_or_diagnosis") or "this").strip()
@@ -165,6 +175,8 @@ def _keyword_fallback_match(records: List[Dict[str, Any]], query: str) -> List[D
                 str(rec.get("doctor_name") or ""),
                 str(rec.get("notes") or ""),
                 str(rec.get("pharmacy_name") or ""),
+                str(rec.get("transcription") or ""),
+                str(rec.get("analysis") or ""),
                 " ".join(str(m.get("name") or "") for m in (rec.get("medicines") or []) if isinstance(m, dict)),
             ]
         ).lower()
@@ -175,13 +187,23 @@ def _keyword_fallback_match(records: List[Dict[str, Any]], query: str) -> List[D
     return [pair[1] for pair in scored[:3]]
 
 
-def semantic_search_records(records: List[Dict[str, Any]], query: str) -> Dict[str, Any]:
+def semantic_search_records(
+    records: List[Dict[str, Any]],
+    query: str,
+    consultations: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     """
-    Search a user's own consultation/pharmacy history semantically.
+    Search a user's own pharmacy bills and platform consultations semantically.
     Retrieves matching records only; never recommends or guesses.
     """
     clean_query = (query or "").strip()
-    if not records:
+    combined: List[Dict[str, Any]] = []
+    for rec in records or []:
+        combined.append({**rec, "_source": "pharmacy"})
+    for con in consultations or []:
+        combined.append({**con, "_source": "consultation"})
+
+    if not combined:
         return {
             "matched": False,
             "matches": [],
@@ -194,29 +216,52 @@ def semantic_search_records(records: List[Dict[str, Any]], query: str) -> Dict[s
             "answer": "Please tell me what symptom, medicine, or doctor you want to look up.",
         }
 
+    # Broad medication/history lookup (e.g. "what are my current meds?", "latest bill")
+    broad_queries = {"meds", "medications", "medicines", "my meds", "my medications", "my medicines", "latest", "all", "history"}
+    if clean_query.lower() in broad_queries and records:
+        latest = [{**rec, "_source": "pharmacy"} for rec in records[:3]]
+        summaries = [format_record_summary(rec) for rec in latest]
+        return {
+            "matched": True,
+            "matches": latest,
+            "answer": "\n\n".join(summaries) + "\n\nIf it's different or worse, see a doctor.",
+        }
+
     compact_records = []
     by_id: Dict[str, Dict[str, Any]] = {}
-    for idx, rec in enumerate(records[:50]):
+    for idx, rec in enumerate(combined[:60]):
         rid = str(rec.get("id") or idx)
         by_id[rid] = rec
-        compact_records.append(
-            {
-                "id": rid,
-                "date": rec.get("bill_date") or str(rec.get("created_at") or "")[:10],
-                "doctor": rec.get("doctor_name"),
-                "symptom": rec.get("symptom_or_diagnosis"),
-                "medicines": [
-                    f"{m.get('name', '')} {m.get('strength', '')}".strip()
-                    for m in (rec.get("medicines") or [])
-                    if isinstance(m, dict)
-                ],
-                "notes": rec.get("notes"),
-                "pharmacy": rec.get("pharmacy_name"),
-            }
-        )
+        if rec.get("_source") == "consultation":
+            compact_records.append(
+                {
+                    "id": rid,
+                    "type": "web_consultation",
+                    "date": str(rec.get("created_at") or "")[:10],
+                    "symptom_or_query": rec.get("transcription"),
+                    "summary": str(rec.get("analysis") or "")[:300],
+                }
+            )
+        else:
+            compact_records.append(
+                {
+                    "id": rid,
+                    "type": "pharmacy_bill",
+                    "date": rec.get("bill_date") or str(rec.get("created_at") or "")[:10],
+                    "doctor": rec.get("doctor_name"),
+                    "symptom": rec.get("symptom_or_diagnosis"),
+                    "medicines": [
+                        f"{m.get('name', '')} {m.get('strength', '')}".strip()
+                        for m in (rec.get("medicines") or [])
+                        if isinstance(m, dict)
+                    ],
+                    "notes": rec.get("notes"),
+                    "pharmacy": rec.get("pharmacy_name"),
+                }
+            )
 
     prompt = (
-        "You are matching a user's question against ONLY their own saved medical history.\n"
+        "You are matching a user's question against ONLY their own saved medical history (pharmacy bills and web consultations).\n"
         "Understand medical synonyms (e.g. 'throat pain' matches 'sore throat' or 'pharyngitis'; "
         "'high temp' matches 'viral fever'; 'runny nose' matches 'cold' or 'rhinitis').\n"
         "Return strict JSON only: {\"matched_ids\": [\"id1\", ...]}\n"
@@ -236,7 +281,7 @@ def semantic_search_records(records: List[Dict[str, Any]], query: str) -> Dict[s
                 matched_records.append(by_id[key])
     except Exception as err:
         logger.warning(f"LLM semantic search fallback triggered: {err}")
-        matched_records = _keyword_fallback_match(records, clean_query)
+        matched_records = _keyword_fallback_match(combined, clean_query)
 
     if not matched_records:
         return {

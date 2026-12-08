@@ -13,6 +13,7 @@ from typing import Dict, Any, List
 HELP_TEXT = """
 🤖 **AI Health Companion — Available Commands**
 
+• `/link <your@email.com>` — Connect your Medly web account in 1 step
 • `/timezone <Asia/Kolkata>` — View or update your local timezone
 • `/pause` — Temporarily pause all active reminders
 • `/resume` — Resume all scheduled reminders

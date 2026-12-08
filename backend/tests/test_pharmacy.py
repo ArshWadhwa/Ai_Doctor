@@ -77,6 +77,23 @@ def test_semantic_search_records_matches_synonym_and_never_guesses():
         assert "couldn't find" in empty_res["answer"].lower()
 
 
+def test_semantic_search_includes_web_consultations():
+    consultations = [
+        {
+            "id": "con-1",
+            "created_at": "2025-09-27T14:40:25+00:00",
+            "transcription": "I am seeing some hair loss.",
+            "analysis": "Discuss scalp health and iron/vitamin levels with a dermatologist.",
+        }
+    ]
+    with patch("tools.pharmacy.analyze_text_only", return_value='{"matched_ids": ["con-1"]}'):
+        res = semantic_search_records([], "last time I asked about hair fall", consultations=consultations)
+        assert res["matched"] is True
+        assert "2025-09-27" in res["answer"]
+        assert "hair loss" in res["answer"]
+        assert "If it's different or worse, see a doctor." in res["answer"]
+
+
 def test_delete_all_user_data_removes_storage_and_tables():
     mock_sb = MagicMock()
     mock_sb.storage.from_.return_value.list.return_value = [{"name": "bill1.jpg"}]

@@ -1099,22 +1099,70 @@ async def api_validate_output(payload: dict):
 async def cron_tick():
     """
     Spec v2 External Cron Tick Endpoint.
-    Pings Supabase to prevent free-tier project pausing and keeps backend warm.
+    Pings Supabase, keeps backend warm, and dispatches due reminders from the DB queue.
     """
     logger.info("Cron /tick received - processing due queue and keeping service warm")
     db_active = False
+    dispatched = 0
     if supabase and supabase_initialized:
         try:
-            supabase.table("users").select("id").limit(1).execute()
+            now_iso = datetime.now(timezone.utc).isoformat()
+            due_res = (
+                supabase.table("reminders")
+                .select("id, user_id, title, kind, rrule, scheduled_for")
+                .eq("status", "active")
+                .lte("scheduled_for", now_iso)
+                .limit(25)
+                .execute()
+            )
             db_active = True
+            for rem in due_res.data or []:
+                try:
+                    u_res = supabase.table("users").select("telegram_chat_id").eq("id", rem["user_id"]).limit(1).execute()
+                    chat_id = u_res.data[0].get("telegram_chat_id") if u_res.data else None
+                    next_fire_dt = datetime.now(timezone.utc) + timedelta(days=1)
+                    course_finished = False
+                    rrule_str = str(rem.get("rrule") or "")
+                    if "UNTIL=" in rrule_str:
+                        try:
+                            until_iso = rrule_str.split("UNTIL=", 1)[1].split(";", 1)[0].strip()
+                            until_dt = datetime.fromisoformat(until_iso.replace("Z", "+00:00"))
+                            if next_fire_dt > until_dt:
+                                course_finished = True
+                        except Exception:
+                            pass
+
+                    if chat_id:
+                        label = f"{rem['title']} (Final dose of your course 🎉)" if (rem.get("kind") == "recurring" and course_finished) else rem["title"]
+                        await dispatch_scheduled_reminder(int(chat_id), label, 0)
+                        dispatched += 1
+
+                    if rem.get("kind") == "recurring" and not course_finished:
+                        supabase.table("reminders").update({"scheduled_for": next_fire_dt.isoformat()}).eq("id", rem["id"]).execute()
+                    else:
+                        supabase.table("reminders").update({"status": "completed"}).eq("id", rem["id"]).execute()
+                        if chat_id and rem.get("kind") == "recurring" and course_finished:
+                            check_markup = {
+                                "inline_keyboard": [[
+                                    {"text": "Yes, Course Ended ✅", "callback_data": "rem_course_ended"},
+                                    {"text": "Keep Reminding 🔁", "callback_data": "rem_keep_active"},
+                                ]]
+                            }
+                            await send_telegram_reply(
+                                int(chat_id),
+                                f"💊 Course Check-in\n\n🎯 Action: {rem['title']}\nIt looks like your prescription course may have ended today. Have you finished this medication?",
+                                check_markup,
+                            )
+                except Exception as rem_err:
+                    logger.warning(f"Failed dispatching due reminder {rem.get('id')}: {rem_err}")
         except Exception as e:
-            logger.debug(f"Tick Supabase keepalive ping: {e}")
+            logger.debug(f"Tick Supabase keepalive/queue check: {e}")
 
     return {
         "status": "ok",
-        "timestamp": datetime.now().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "supabase_pinged": db_active,
-        "dispatched_reminders": 0
+        "dispatched_reminders": dispatched,
     }
 
 async def dispatch_scheduled_reminder(chat_id: int, title: str, delay_seconds: float):
@@ -1129,6 +1177,9 @@ async def dispatch_scheduled_reminder(chat_id: int, title: str, delay_seconds: f
                     {"text": "Done ✅", "callback_data": "rem_done"},
                     {"text": "Snooze 15m ⏳", "callback_data": "rem_snooze_15"},
                     {"text": "Skip ❌", "callback_data": "rem_skip"}
+                ],
+                [
+                    {"text": "Course Ended / Stop Alerts 🛑", "callback_data": "rem_course_ended"}
                 ]
             ]
         }
@@ -1206,6 +1257,51 @@ async def process_telegram_update(update: dict):
                         f"🎯 Action: {task_title}\n"
                         f"⏰ Skipped at: {now_time}\n\n"
                         f"No worries at all—consistency is a journey! We'll catch the next routine. 💪"
+                    )
+                    await edit_telegram_message(cb_chat, cb_msg_id, updated_card, reply_markup=empty_markup)
+
+            elif cb_data == "rem_course_ended":
+                await answer_telegram_callback(cb_id, text="Course marked complete — alerts stopped 🛑")
+                clean_title = task_title.replace("(Final dose of your course 🎉)", "").strip()
+                if supabase and supabase_initialized:
+                    try:
+                        u_res = supabase.table("users").select("id").eq("telegram_chat_id", str(cb_chat)).limit(1).execute()
+                        if u_res.data:
+                            uid = u_res.data[0]["id"]
+                            active_rems = supabase.table("reminders").select("id, title").eq("user_id", uid).eq("status", "active").execute()
+                            for r in active_rems.data or []:
+                                if clean_title.lower() in (r.get("title") or "").lower() or (r.get("title") or "").lower() in clean_title.lower():
+                                    supabase.table("reminders").update({"status": "completed"}).eq("id", r["id"]).execute()
+                    except Exception as err:
+                        logger.warning(f"Failed stopping reminder on callback: {err}")
+                if cb_msg_id:
+                    updated_card = (
+                        f"🛑 Course Ended — Alerts Stopped\n\n"
+                        f"🎯 Action: {clean_title}\n\n"
+                        f"No further alerts will be sent for this medication. Hope you're feeling much better!"
+                    )
+                    await edit_telegram_message(cb_chat, cb_msg_id, updated_card, reply_markup=empty_markup)
+
+            elif cb_data == "rem_keep_active":
+                await answer_telegram_callback(cb_id, text="Extended for 1 more day 🔁")
+                clean_title = task_title.replace("(Final dose of your course 🎉)", "").strip()
+                if supabase and supabase_initialized:
+                    try:
+                        u_res = supabase.table("users").select("id").eq("telegram_chat_id", str(cb_chat)).limit(1).execute()
+                        if u_res.data:
+                            uid = u_res.data[0]["id"]
+                            next_day = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+                            rems = supabase.table("reminders").select("id, title").eq("user_id", uid).eq("kind", "recurring").execute()
+                            for r in rems.data or []:
+                                if clean_title.lower() in (r.get("title") or "").lower() or (r.get("title") or "").lower() in clean_title.lower():
+                                    supabase.table("reminders").update({"status": "active", "scheduled_for": next_day}).eq("id", r["id"]).execute()
+                    except Exception as err:
+                        logger.warning(f"Failed extending reminder on callback: {err}")
+                if cb_msg_id:
+                    updated_card = (
+                        f"🔁 Reminders Extended\n\n"
+                        f"🎯 Action: {clean_title}\n\n"
+                        f"Got it—I'll keep reminding you tomorrow too."
                     )
                     await edit_telegram_message(cb_chat, cb_msg_id, updated_card, reply_markup=empty_markup)
 
@@ -1297,8 +1393,46 @@ async def process_telegram_update(update: dict):
                 await send_telegram_reply(chat_id, link_msg)
                 return
             else:
-                await send_telegram_reply(chat_id, HELP_TEXT)
+                welcome = HELP_TEXT
+                if supabase and supabase_initialized:
+                    try:
+                        linked = supabase.table("users").select("email").eq("telegram_chat_id", str(chat_id)).limit(1).execute()
+                        if not linked.data:
+                            welcome += "\n🔗 Quick Connect: Send `/link your@email.com` to connect your saved bills & consultations!"
+                    except Exception:
+                        pass
+                await send_telegram_reply(chat_id, welcome)
                 return
+        elif cmd == "/link":
+            if len(parts) < 2 or "@" not in parts[1]:
+                await send_telegram_reply(chat_id, "Send your Medly account email like this:\n`/link your@email.com`")
+                return
+            email_input = parts[1].strip().lower()
+            if not supabase or not supabase_initialized:
+                await send_telegram_reply(chat_id, "Database is temporarily unavailable. Please try again shortly.")
+                return
+            try:
+                user_match = supabase.table("users").select("id, email").ilike("email", email_input).limit(1).execute()
+                if not user_match.data:
+                    await send_telegram_reply(
+                        chat_id,
+                        f"I couldn't find a Medly account for {email_input}. Please sign up on the Medly web app first, then run `/link {email_input}`."
+                    )
+                    return
+                uid = user_match.data[0]["id"]
+                supabase.table("users").update({"telegram_chat_id": None}).eq("telegram_chat_id", str(chat_id)).execute()
+                supabase.table("users").update({
+                    "telegram_chat_id": str(chat_id),
+                    "telegram_notifications_enabled": True,
+                }).eq("id", uid).execute()
+                await send_telegram_reply(
+                    chat_id,
+                    f"🎉 Linked to {user_match.data[0]['email']}! You can now ask me about your saved pharmacy bills and consultations anytime."
+                )
+            except Exception as e:
+                logger.error(f"Failed to link via email {email_input}: {e}")
+                await send_telegram_reply(chat_id, "Could not link that account right now. Please try again.")
+            return
         elif cmd == "/help":
             await send_telegram_reply(chat_id, HELP_TEXT)
             return

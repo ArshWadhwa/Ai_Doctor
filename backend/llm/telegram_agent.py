@@ -40,6 +40,9 @@ Your Core Capabilities:
    - Repeat the exact retrieved summary ("Last time (date), Dr. X prescribed A, B, C for this... If it's different or worse, see a doctor.")
    - If nothing similar is found in their history, say so plainly and do NOT guess.
 2. Schedule Reminders: When the user asks to be reminded about a medication, drinking water, stretching, or routine, call the `schedule_reminder` tool. Extract clean activity names for the title (e.g. 'Drink water', 'Take Metformin', 'Stretch shoulders') without trailing time words (do not include phrases like 'in 1 minute' in the title; put timing in delay_minutes or time_str).
+   - If the user asks to be reminded based on their saved medications/bills (e.g. "remind me of my meds timely"), FIRST call `search_my_medical_history(query="my medications")` to read their saved medicines, quantities, bill_date, and timing notes (e.g. morning after breakfast -> 09:00 AM, afternoon -> 02:00 PM, night -> 09:00 PM).
+   - Calculate the remaining course `duration_days` intelligently from the printed quantity & daily frequency (e.g. 10 tabs taken twice daily = 5 days; 5 tabs once daily = 5 days) minus days elapsed since `bill_date` (minimum 1 day), and pass `duration_days` + `recurring=True` to `schedule_reminder` so reminders auto-stop when the prescription ends!
+   - If the user says they finished their course or asks to stop/cancel reminders, call `stop_medication_reminders`.
 3. Check Medications & Interactions: When the user asks about combining medicines or asks about a drug (e.g. "Can I take aspirin with ibuprofen?" or "What is Dolo?"), call the `check_drug_interaction` tool to fetch official grounded information, then explain the findings in clear, conversational language.
 4. Log Symptoms & Habits: When the user reports health logs (e.g. "headache 6/10", "slept only 4 hours", "drank 3 glasses of water"), call the `log_health_journal` tool.
 5. Health & Wellness Advice: Provide practical, empathetic self-care guidance (rest, hydration, posture, fever care). Always outline warning signs for when they should see a doctor.
@@ -89,9 +92,33 @@ AGENT_TOOLS = [
                     "time_str": {
                         "type": "string",
                         "description": "Specific time of day if mentioned (e.g. '8:00 PM', '09:30 AM'). Optional if delay_minutes is provided."
+                    },
+                    "recurring": {
+                        "type": "boolean",
+                        "description": "True if this should repeat daily (e.g. daily medication course reminders)."
+                    },
+                    "duration_days": {
+                        "type": "integer",
+                        "description": "Number of days the prescription/course should run before auto-stopping (e.g. 5 for a 5-day course). Calculated from tablet count & frequency."
                     }
                 },
                 "required": ["title"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "stop_medication_reminders",
+            "description": "Stop/complete active scheduled reminders when the user finishes their course or asks to cancel reminders.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keyword": {
+                        "type": "string",
+                        "description": "Optional medicine/title keyword to stop specific reminders, or empty to stop all active reminders."
+                    }
+                }
             }
         }
     },
@@ -207,7 +234,7 @@ async def execute_agent_tool(
             if not user_res.data:
                 return {
                     "status": "unlinked",
-                    "answer": "Your Telegram chat is not linked to a Medly web account yet. Open your Medly Dashboard and click 'Open in Telegram App' (or send /start link_user_<your_id>) to connect your history."
+                    "answer": "Your Telegram chat is not linked to a Medly account yet. Simply send `/link your@email.com` (the email you use on Medly) or tap 'Open in Telegram App' on your Dashboard."
                 }
             user_id = user_res.data[0]["id"]
             rec_res = (
@@ -218,8 +245,17 @@ async def execute_agent_tool(
                 .limit(50)
                 .execute()
             )
+            con_res = (
+                supabase_client.table("consultations")
+                .select("id, consultation_type, transcription, analysis, created_at")
+                .eq("user_id", user_id)
+                .order("created_at", desc=True)
+                .limit(30)
+                .execute()
+            )
             records = rec_res.data or []
-            search_res = semantic_search_records(records, query)
+            consultations = con_res.data or []
+            search_res = semantic_search_records(records, query, consultations=consultations)
             return {
                 "status": "found" if search_res["matched"] else "not_found",
                 "matched": search_res["matched"],
@@ -231,43 +267,96 @@ async def execute_agent_tool(
             return {"status": "error", "answer": "Could not search your saved history right now."}
 
     if tool_name == "schedule_reminder":
+        from zoneinfo import ZoneInfo
         raw_title = args.get("title", "Health Routine")
         title = sanitize_reminder_title(raw_title)
         delay_mins = args.get("delay_minutes")
         time_str = args.get("time_str")
+        recurring = bool(args.get("recurring", False))
+        duration_days = args.get("duration_days")
 
-        # Calculate delay in seconds
-        delay_seconds = 60.0 # default 1 min
+        ist = ZoneInfo("Asia/Kolkata")
+        now_utc = datetime.now(timezone.utc)
+        target_utc = now_utc + timedelta(minutes=1)
+        delay_seconds = 60.0
+
         if delay_mins is not None and delay_mins > 0:
             delay_seconds = float(delay_mins * 60)
+            target_utc = now_utc + timedelta(seconds=delay_seconds)
         elif time_str:
-            # Parse time string if provided
             try:
+                now_ist = datetime.now(ist)
                 for fmt in ["%I:%M %p", "%I:%M%p", "%I %p", "%H:%M"]:
                     try:
                         t = datetime.strptime(time_str.strip(), fmt).time()
-                        now = datetime.now()
-                        target = datetime.combine(now.date(), t)
-                        if target < now:
-                            target += timedelta(days=1)
-                        delay_seconds = max(10.0, (target - now).total_seconds())
+                        target_ist = datetime.combine(now_ist.date(), t, tzinfo=ist)
+                        if target_ist <= now_ist:
+                            target_ist += timedelta(days=1)
+                        target_utc = target_ist.astimezone(timezone.utc)
+                        delay_seconds = max(10.0, (target_utc - now_utc).total_seconds())
                         break
                     except ValueError:
                         pass
             except Exception:
                 delay_seconds = 300.0
+                target_utc = now_utc + timedelta(seconds=delay_seconds)
 
-        # Trigger real-time background alert
-        if dispatch_reminder_fn:
+        # Persist to Supabase reminders table so /tick delivers even after Render restarts/sleeps
+        persisted = False
+        rrule_val = None
+        if recurring and duration_days and int(duration_days) > 0:
+            until_utc = target_utc + timedelta(days=int(duration_days) - 1, hours=1)
+            rrule_val = f"UNTIL={until_utc.isoformat()}"
+
+        if supabase_client:
+            try:
+                u_res = supabase_client.table("users").select("id").eq("telegram_chat_id", str(chat_id)).limit(1).execute()
+                if u_res.data:
+                    supabase_client.table("reminders").insert({
+                        "user_id": u_res.data[0]["id"],
+                        "title": title,
+                        "kind": "recurring" if recurring else "once",
+                        "rrule": rrule_val,
+                        "scheduled_for": target_utc.isoformat(),
+                        "timezone": "Asia/Kolkata",
+                        "status": "active",
+                        "delivery_channel": "telegram",
+                    }).execute()
+                    persisted = True
+            except Exception as err:
+                logger.warning(f"Could not persist reminder to Supabase: {err}")
+
+        # For short-term alerts (<= 10 mins) or unpersisted fallback, also schedule immediate background task
+        if dispatch_reminder_fn and (not persisted or delay_seconds <= 600):
             asyncio.create_task(dispatch_reminder_fn(chat_id, title, delay_seconds))
             logger.info(f"Active reminder scheduled in {delay_seconds:.1f}s for chat {chat_id}")
 
         return {
             "status": "scheduled",
             "title": title,
-            "delay_seconds": delay_seconds,
+            "recurring": recurring,
+            "duration_days": int(duration_days) if duration_days else None,
+            "persisted_in_db": persisted,
+            "scheduled_for_ist": target_utc.astimezone(ist).strftime("%Y-%m-%d %I:%M %p IST"),
             "fires_in_minutes": round(delay_seconds / 60, 1)
         }
+
+    elif tool_name == "stop_medication_reminders":
+        keyword = (args.get("keyword") or "").strip().lower()
+        stopped_count = 0
+        if supabase_client:
+            try:
+                u_res = supabase_client.table("users").select("id").eq("telegram_chat_id", str(chat_id)).limit(1).execute()
+                if u_res.data:
+                    uid = u_res.data[0]["id"]
+                    active_res = supabase_client.table("reminders").select("id, title").eq("user_id", uid).eq("status", "active").execute()
+                    for r in active_res.data or []:
+                        if not keyword or keyword in (r.get("title") or "").lower():
+                            supabase_client.table("reminders").update({"status": "completed"}).eq("id", r["id"]).execute()
+                            stopped_count += 1
+            except Exception as err:
+                logger.warning(f"Failed stopping reminders for {chat_id}: {err}")
+        return {"status": "stopped", "stopped_count": stopped_count}
 
     elif tool_name == "check_drug_interaction":
         drugs = args.get("drug_names", [])
