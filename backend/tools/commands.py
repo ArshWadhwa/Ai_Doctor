@@ -13,11 +13,12 @@ from typing import Dict, Any, List
 HELP_TEXT = """
 🤖 **AI Health Companion — Available Commands**
 
-• `/link <your@email.com>` — Connect your Medly web account in 1 step
+• `/link` — Learn how to connect from your Medly dashboard
 • `/timezone <Asia/Kolkata>` — View or update your local timezone
-• `/pause` — Temporarily pause all active reminders
-• `/resume` — Resume all scheduled reminders
-• `/export` — Download a JSON export of all your confirmed data
+• `/reminders` — Review or cancel upcoming reminders
+• `/pause` — Pause all active reminders immediately
+• `/resume` — Resume paused upcoming reminders
+• `/clear` — Clear conversation memory
 • `/delete_my_data` — Permanently delete all your records from the database
 • `/privacy` — Read our data handling policy and security disclosures
 • `/help` — Show this command reference
@@ -30,12 +31,10 @@ You can also type naturally:
 
 PRIVACY_TEXT = """
 🔒 **AI Health Companion — Privacy & Data Disclosure**
-(Compliant with DPDP Act principles of purpose limitation and user control)
-
-1. **What we store:** Your Telegram ID, timezone, confirmed reminders, and structured journal entries.
-2. **What we NEVER store:** Raw message audio or unconfirmed clinical free-text.
-3. **Telegram Cloud Note:** Telegram bot chats are stored on Telegram servers and are not end-to-end encrypted. Avoid sharing highly confidential clinical documents over chat.
-4. **LLM Processing:** Your query text is processed by OpenRouter models under zero-data-retention APIs.
+1. **What we store:** Linked account, timezone, reminder drafts, schedules and your responses.
+2. **Notifications:** Routine details are hidden until you request them. Recovery prompts ask how you feel.
+3. **Telegram:** Bot chats use Telegram cloud storage. Avoid sharing highly sensitive details.
+4. **AI:** Messages and relevant records may be processed by AI providers.
 5. **Right to Erasure:** You can run `/delete_my_data` at any time to purge all your records.
 """
 

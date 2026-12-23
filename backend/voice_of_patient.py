@@ -13,7 +13,7 @@ def get_groq_client(api_key: str):
     """Get or create a singleton Groq client for connection reuse"""
     global _groq_client
     if _groq_client is None:
-        _groq_client = Groq(api_key=api_key)
+        _groq_client = Groq(api_key=api_key, timeout=15, max_retries=0)
     return _groq_client
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s-%(levelname)s -%(message)s')
@@ -78,14 +78,10 @@ def transcribe_with_groq(GROQ_API_KEY, audio_filepath, stt_model):
     
     client = get_groq_client(GROQ_API_KEY)  # Use singleton client
     
-    try:
-        with open(audio_filepath, "rb") as audio_file:
-            transcription = client.audio.transcriptions.create(
-                model=stt_model,
-                file=audio_file,
-                language="en"
-            )
-        return transcription.text
-    except Exception as e:
-        logging.error(f"Transcription error: {e}")
-        return f"Transcription failed: {str(e)}"
+    with open(audio_filepath, "rb") as audio_file:
+        transcription = client.audio.transcriptions.create(
+            model=stt_model,
+            file=audio_file,
+            language="en",
+        )
+    return transcription.text

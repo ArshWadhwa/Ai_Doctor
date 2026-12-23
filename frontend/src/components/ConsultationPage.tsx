@@ -1,34 +1,11 @@
+import ReminderPanel from './ReminderPanel';
 import React, { useState, useRef } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import { AsklepiosCross, ActionPlusButton } from './BrandElements';
+import { AsklepiosCross } from './BrandElements';
 import { consultationService as dbConsultationService } from '../services/database';
-import { 
-  Mic, 
-  MicOff, 
-  Upload, 
-  X, 
-  ArrowLeft, 
-  Play, 
-  Pause,
-  Loader,
-  CheckCircle2,
-  Sparkles,
-  Volume2,
-  AlertCircle,
-  FileText,
-  ShieldCheck,
-  RotateCcw
-} from 'lucide-react';
-import { consultationService, API_BASE_URL } from '../services/api';
-
-interface ConsultationResult {
-  transcription: string;
-  analysis: string;
-  audio_url?: string;
-  is_emergency?: boolean;
-  red_flag_category?: string;
-}
+import { Mic, MicOff, Upload, X, Play, Pause, Loader, CheckCircle2, Volume2, AlertCircle, FileText, ShieldCheck, RotateCcw } from 'lucide-react';
+import { consultationService, type ConsultationResult } from '../services/api';
 
 const ConsultationPage: React.FC = () => {
   const { user } = useAuth();
@@ -37,16 +14,43 @@ const ConsultationPage: React.FC = () => {
   const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
   const [selectedImage, setSelectedImage] = useState<File | null>(null);
   const [imagePreview, setImagePreview] = useState<string | null>(null);
+  const [visit, setVisit] = useState<string>();
   const [result, setResult] = useState<ConsultationResult | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [loadingAudio, setLoadingAudio] = useState(false);
+  const audioUrl = useRef<string | undefined>(undefined);
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [textSymptoms, setTextSymptoms] = useState('');
-  
+  const { state } = useLocation();
+  const [textSymptoms, setTextSymptoms] = useState<string>(() => typeof state?.symptoms === 'string' ? state.symptoms : '');
+
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
+
+  React.useEffect(() => () => {
+    if (audioUrl.current) URL.revokeObjectURL(audioUrl.current);
+    const recorder = mediaRecorderRef.current;
+    if (recorder) {
+      recorder.onstop = null;
+      recorder.stream.getTracks().forEach(track => track.stop());
+    }
+    if (timerRef.current) clearInterval(timerRef.current);
+  }, []);
+
+  const [params] = useSearchParams();
+  const mode = params.get('mode');
+
+  React.useEffect(() => {
+    if (mode !== 'voice' && mode !== 'image') return;
+    const frame = requestAnimationFrame(() => {
+      const button = document.getElementById('attach-' + mode);
+      button?.focus({ preventScroll: true });
+      button?.scrollIntoView({ block: 'nearest' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [mode]);
 
   const startRecording = async () => {
     try {
@@ -55,13 +59,13 @@ const ConsultationPage: React.FC = () => {
       const mediaRecorder = new MediaRecorder(stream);
       mediaRecorderRef.current = mediaRecorder;
 
-      const chunks: BlobPart[] = [];
+      const chunks: Blob[] = [];
       mediaRecorder.ondataavailable = (event) => {
         chunks.push(event.data);
       };
 
       mediaRecorder.onstop = () => {
-        const blob = new Blob(chunks, { type: 'audio/wav' });
+        const blob = new Blob(chunks, { type: mediaRecorder.mimeType || chunks[0]?.type });
         setAudioBlob(blob);
         stream.getTracks().forEach(track => track.stop());
         if (timerRef.current) clearInterval(timerRef.current);
@@ -118,54 +122,71 @@ const ConsultationPage: React.FC = () => {
 
     try {
       const response = await consultationService.medicalConsultation(
-        selectedImage, 
+        selectedImage,
         audioBlob,
         textSymptoms
       );
-      
+
       setResult(response);
 
       // Save to Supabase database
       const consultationData = {
         user_id: user?.id ?? 'guest',
         consultation_type: (selectedImage && (audioBlob || textSymptoms)
-          ? 'combined' 
-          : selectedImage 
-            ? 'image' 
+          ? 'combined'
+          : selectedImage
+            ? 'image'
             : 'voice') as 'combined' | 'image' | 'voice',
         transcription: response.transcription || (textSymptoms ? textSymptoms : null),
         analysis: response.analysis || null,
         audio_url: response.audio_url || null,
-        image_url: selectedImage ? URL.createObjectURL(selectedImage) : null,
+        image_url: null,
         status: 'completed' as const
       };
 
-      await dbConsultationService.createConsultation(consultationData);
-    } catch (err) {
-      setError('Diagnostic processing encountered an issue. Please verify backend connectivity.');
-      console.error('Consultation error:', err);
+      const saved = await dbConsultationService.createConsultation(consultationData);
+      setVisit(saved.data?.id);
+      if (saved.error) setError('Your summary is ready, but it could not be saved to history.');
+    } catch {
+      setError('We couldn’t prepare your summary. Please try again.');
     } finally {
       setIsLoading(false);
     }
   };
 
-  const playAudio = () => {
-    if (result?.audio_url && audioRef.current) {
-      if (isPlayingAudio) {
-        audioRef.current.pause();
-        setIsPlayingAudio(false);
-      } else {
-        audioRef.current.play();
-        setIsPlayingAudio(true);
+  const playAudio = async () => {
+    const player = audioRef.current;
+    if (!player || !result || loadingAudio || result.is_emergency) return;
+    if (!player.paused) {
+      player.pause();
+      return;
+    }
+    try {
+      if (!audioUrl.current) {
+        setLoadingAudio(true);
+        const blob = await consultationService.textToSpeech(result.analysis);
+        if (player !== audioRef.current) return;
+        audioUrl.current = URL.createObjectURL(blob);
+        player.src = audioUrl.current;
       }
+      await player.play();
+    } catch {
+      if (player === audioRef.current) setError('Could not play the audio. Please try again.');
+    } finally {
+      if (player === audioRef.current) setLoadingAudio(false);
     }
   };
 
   const resetConsultation = () => {
+    if (audioUrl.current) URL.revokeObjectURL(audioUrl.current);
+    audioUrl.current = undefined;
+    setLoadingAudio(false);
+    setIsPlayingAudio(false);
     setAudioBlob(null);
     setSelectedImage(null);
     setImagePreview(null);
     setResult(null);
+    setVisit(undefined);
     setError(null);
     setTextSymptoms('');
     setRecordingSeconds(0);
@@ -181,87 +202,11 @@ const ConsultationPage: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-[#edf2f7] py-4 sm:py-6 px-2 sm:px-6 lg:px-8 antialiased text-slate-900 flex flex-col items-center">
-      <div className="w-full max-w-[1240px] flex flex-col gap-6">
-        
-        {/* Navigation Bar */}
-        <header className="w-full bg-white rounded-2xl sm:rounded-3xl border border-slate-200/80 shadow-sm px-6 sm:px-8 py-4 flex items-center justify-between">
-          <Link to="/" className="flex items-center gap-3 group focus:outline-none">
-            <div className="w-9 h-9 flex items-center justify-center text-slate-900 group-hover:rotate-90 transition-transform">
-              <AsklepiosCross size={24} />
-            </div>
-            <span className="font-bold text-xl tracking-tight text-slate-900">
-              Medly
-            </span>
-          </Link>
-
-          <nav className="hidden md:flex items-center gap-7">
-            <Link 
-              to="/dashboard" 
-              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
-            >
-              Dashboard
-            </Link>
-            <Link 
-              to="/consultation" 
-              className="text-sm font-semibold text-blue-600 relative py-1"
-            >
-              Consultation
-              <span className="absolute -bottom-1 left-0 right-0 h-0.5 bg-blue-600 rounded-full" />
-            </Link>
-            <Link 
-              to="/bills" 
-              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
-            >
-              Pharmacy Bills
-            </Link>
-            <Link 
-              to="/health-insights" 
-              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
-            >
-              Insights
-            </Link>
-            <Link 
-              to="/consultation-history" 
-              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
-            >
-              History
-            </Link>
-            <Link 
-              to="/profile" 
-              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
-            >
-              Profile
-            </Link>
-          </nav>
-
-          <div className="flex items-center gap-3">
-            <Link
-              to="/dashboard"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors"
-            >
-              <ArrowLeft size={14} />
-              <span>Back to Dashboard</span>
-            </Link>
-          </div>
-        </header>
-
-        {/* Header Hero Title */}
-        <div className="text-center py-4">
-          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200 mb-3">
-            <Sparkles size={14} /> Multi-Modal Diagnostic Console
-          </div>
-          <h1 className="text-3xl sm:text-4xl font-bold text-slate-950 tracking-tight">
-            AI Clinical Consultation
-          </h1>
-          <p className="text-xs sm:text-sm text-slate-600 mt-1 max-w-xl mx-auto">
-            Provide symptoms by recording your voice, typing clinical notes, or attaching medical images. Medly generates differential assessment with ICD-10 coding.
-          </p>
-        </div>
+    <div className="subpage consultationpage">
 
         {/* Main Consultation Card */}
-        <main className="bg-white rounded-3xl sm:rounded-[36px] border border-slate-200/80 shadow-xl p-6 sm:p-10 lg:p-12 relative overflow-hidden">
-          
+        <main className="bg-white rounded-3xl sm:rounded-[36px] border border-slate-200/80 shadow-xl p-5 sm:p-8 relative">
+
           {error && (
             <div className="mb-6 p-4 bg-red-50 border border-red-200 rounded-2xl flex items-center gap-3 text-red-700 text-xs sm:text-sm animate-in fade-in">
               <AlertCircle size={18} className="flex-shrink-0 text-red-500" />
@@ -270,7 +215,11 @@ const ConsultationPage: React.FC = () => {
           )}
 
           {!result ? (
-            <div className="space-y-8">
+            <div className="space-y-6">
+              <div>
+                <h2 className="section-heading">How are you feeling?</h2>
+                <p className="text-sm text-slate-600 mt-1">Write a note, record your symptoms or add an image. You can combine them.</p>
+              </div>
               {/* Text Description Box */}
               <div className="p-6 rounded-3xl bg-slate-50 border border-slate-200/80">
                 <div className="flex items-center justify-between mb-3">
@@ -279,14 +228,15 @@ const ConsultationPage: React.FC = () => {
                       <FileText size={16} />
                     </div>
                     <div>
-                      <h3 className="text-sm font-bold text-slate-900">Symptom Description</h3>
-                      <p className="text-[11px] text-slate-500">Provide details regarding onset, severity, and triggers</p>
+                      <h3 className="text-sm font-bold text-slate-900">Symptoms</h3>
+                      <p className="text-[11px] text-slate-500">When did it start? How does it feel?</p>
                     </div>
                   </div>
-                  <span className="text-[11px] text-slate-400 font-medium">Text or Spoken</span>
+
                 </div>
 
                 <textarea
+                  aria-label="Symptoms" maxLength={4000}
                   value={textSymptoms}
                   onChange={(e) => setTextSymptoms(e.target.value)}
                   placeholder="e.g. Sharp pain in lower right abdomen starting 4 hours ago, accompanied by low-grade fever and mild nausea..."
@@ -297,18 +247,16 @@ const ConsultationPage: React.FC = () => {
 
               {/* Two Column Grid: Voice & Image Upload */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                
+
                 {/* Voice Recording Box */}
-                <div className="p-6 rounded-3xl bg-slate-50 border border-slate-200/80 flex flex-col justify-between">
+                <div className={`attachment voice ${mode === 'voice' ? 'chosen' : ''}`}>
                   <div>
                     <div className="flex items-center justify-between mb-4">
                       <div className="flex items-center gap-2.5">
-                        <div className="w-8 h-8 rounded-xl bg-white border border-slate-200 flex items-center justify-center text-blue-600">
-                          <Mic size={16} />
-                        </div>
+                        <span className="action-art voice" aria-hidden="true" />
                         <div>
-                          <h3 className="text-sm font-bold text-slate-900">Voice Note</h3>
-                          <p className="text-[11px] text-slate-500">Natural spoken audio recording</p>
+                          <h3 className="text-sm font-bold text-slate-900">Voice note</h3>
+                          <p className="text-[11px] text-slate-500">Describe your symptoms</p>
                         </div>
                       </div>
                       {isRecording && (
@@ -347,12 +295,13 @@ const ConsultationPage: React.FC = () => {
                         ) : (
                           <div className="space-y-3">
                             <button
+                              id="attach-voice"
                               onClick={startRecording}
                               disabled={isLoading}
                               className="w-full py-4 px-4 bg-white hover:bg-blue-50 border border-slate-200/80 hover:border-blue-300 text-slate-800 hover:text-blue-700 rounded-2xl font-semibold text-xs flex items-center justify-center gap-2 shadow-sm transition-all active:scale-95"
                             >
                               <Mic size={18} className="text-blue-600" />
-                              <span>Click to Record Symptoms</span>
+                              <span>Record voice</span>
                             </button>
                             <p className="text-[11px] text-slate-400">Speak clearly near your microphone</p>
                           </div>
@@ -376,34 +325,32 @@ const ConsultationPage: React.FC = () => {
                 </div>
 
                 {/* Medical Scan Dropzone */}
-                <div className="p-6 rounded-3xl bg-slate-50 border border-slate-200/80 flex flex-col justify-between">
+                <div className={`attachment photo ${mode === 'image' ? 'chosen' : ''}`}>
                   <div>
                     <div className="flex items-center justify-between mb-4">
                       <div className="flex items-center gap-2.5">
-                        <div className="w-8 h-8 rounded-xl bg-white border border-slate-200 flex items-center justify-center text-sky-600">
-                          <Upload size={16} />
-                        </div>
+                        <span className="action-art photo" aria-hidden="true" />
                         <div>
-                          <h3 className="text-sm font-bold text-slate-900">Medical Imaging</h3>
-                          <p className="text-[11px] text-slate-500">X-Rays, Derm photos, MRI slices</p>
+                          <h3 className="text-sm font-bold text-slate-900">Medical image</h3>
+                          <p className="text-[11px] text-slate-500">Add a photo or scan</p>
                         </div>
                       </div>
                     </div>
 
                     {!imagePreview ? (
-                      <div
+                      <button id="attach-image" type="button"
                         onClick={() => fileInputRef.current?.click()}
-                        className="border-2 border-dashed border-slate-200 hover:border-blue-400 bg-white hover:bg-blue-50/40 rounded-2xl p-6 text-center cursor-pointer transition-all group"
+                        className="w-full border-2 border-dashed border-slate-200 hover:border-blue-400 bg-white hover:bg-blue-50/40 rounded-2xl p-6 text-center cursor-pointer transition-all group"
                       >
                         <Upload size={24} className="mx-auto text-slate-400 group-hover:text-blue-600 mb-2 transition-colors" />
-                        <p className="text-xs font-bold text-slate-800">Attach Medical Image</p>
-                        <p className="text-[11px] text-slate-400 mt-0.5">PNG, JPG, DICOM preview supported</p>
-                      </div>
+                        <p className="text-xs font-bold text-slate-800">Choose an image</p>
+                        <p className="text-[11px] text-slate-400 mt-0.5">PNG or JPG</p>
+                      </button>
                     ) : (
                       <div className="relative rounded-2xl overflow-hidden border border-slate-200 bg-slate-900">
-                        <img 
-                          src={imagePreview} 
-                          alt="Medical scan preview" 
+                        <img
+                          src={imagePreview}
+                          alt="Medical scan preview"
                           className="w-full h-36 object-contain"
                         />
                         <button
@@ -419,7 +366,7 @@ const ConsultationPage: React.FC = () => {
                     <input
                       ref={fileInputRef}
                       type="file"
-                      accept="image/*"
+                      accept="image/jpeg,image/png,image/webp"
                       onChange={handleImageUpload}
                       className="hidden"
                     />
@@ -432,23 +379,23 @@ const ConsultationPage: React.FC = () => {
               <div className="pt-4 flex flex-col items-center">
                 <button
                   onClick={handleSubmit}
-                  disabled={isLoading || (!audioBlob && !selectedImage && !textSymptoms.trim())}
-                  className="w-full sm:w-auto min-w-[320px] py-4 px-8 bg-blue-600 hover:bg-blue-700 active:scale-95 disabled:opacity-40 disabled:pointer-events-none text-white font-semibold text-sm sm:text-base rounded-2xl shadow-lg shadow-blue-500/25 transition-all flex items-center justify-center gap-2.5"
+                  disabled={isLoading || isRecording || (!audioBlob && !selectedImage && !textSymptoms.trim())}
+                  className="w-full sm:w-auto sm:min-w-[270px] py-4 px-8 bg-blue-600 hover:bg-blue-700 active:scale-95 disabled:opacity-40 disabled:pointer-events-none text-white font-semibold text-sm sm:text-base rounded-2xl shadow-lg shadow-blue-500/25 transition-all flex items-center justify-center gap-2.5"
                 >
                   {isLoading ? (
                     <>
                       <Loader size={18} className="animate-spin" />
-                      <span>Synthesizing Clinical Analysis...</span>
+                      <span>Preparing your summary…</span>
                     </>
                   ) : (
                     <>
                       <AsklepiosCross size={18} color="#ffffff" />
-                      <span>Generate AI Diagnostic Analysis</span>
+                      <span>Get AI summary</span>
                     </>
                   )}
                 </button>
                 <p className="text-[11px] text-slate-400 mt-2">
-                  Powered by Whisper speech recognition, Llama 4 Scout vision AI, and ElevenLabs voice
+                  AI summaries can contain errors. Discuss medical decisions with a clinician.
                 </p>
               </div>
             </div>
@@ -461,8 +408,8 @@ const ConsultationPage: React.FC = () => {
                     <CheckCircle2 size={22} />
                   </div>
                   <div>
-                    <h2 className="text-xl font-bold text-slate-950">Clinical Diagnostic Report</h2>
-                    <p className="text-xs text-slate-500">Completed by Medly AI Intelligence Node</p>
+                    <h2 className="text-xl font-bold text-slate-950">Consultation summary</h2>
+                    <p className="text-xs text-slate-500">Prepared by Medly AI</p>
                   </div>
                 </div>
 
@@ -535,29 +482,30 @@ const ConsultationPage: React.FC = () => {
               )}
 
               {/* AI Doctor Spoken Audio Playback (Suppressed during emergencies) */}
-              {!result.is_emergency && result.audio_url && (
+              {!result.is_emergency && visit && <ReminderPanel visit={visit} />}
+              {!result.is_emergency && result.analysis && (
                 <div className="p-6 rounded-2xl bg-slate-50 border border-slate-200/80 flex flex-col sm:flex-row items-center justify-between gap-4">
                   <div className="flex items-center gap-3">
                     <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shadow-md shadow-blue-500/20">
                       <Volume2 size={20} />
                     </div>
                     <div>
-                      <h4 className="text-sm font-bold text-slate-900">Spoken Doctor Response</h4>
+                      <h4 className="text-sm font-bold text-slate-900">Spoken summary</h4>
                       <p className="text-xs text-slate-500">Audio playback of clinical insights</p>
                     </div>
                   </div>
 
                   <button
-                    onClick={playAudio}
+                    onClick={playAudio} disabled={loadingAudio}
                     className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-semibold text-xs flex items-center gap-2 shadow-sm transition-all"
                   >
                     {isPlayingAudio ? <Pause size={14} /> : <Play size={14} />}
-                    <span>{isPlayingAudio ? 'Pause Response' : 'Listen to Diagnosis'}</span>
+                    <span>{loadingAudio ? 'Preparing…' : isPlayingAudio ? 'Pause' : 'Listen to summary'}</span>
                   </button>
 
                   <audio
                     ref={audioRef}
-                    src={`${API_BASE_URL}${result.audio_url}`}
+                    onPlay={() => setIsPlayingAudio(true)}
                     onEnded={() => setIsPlayingAudio(false)}
                     onPause={() => setIsPlayingAudio(false)}
                   />
@@ -593,7 +541,6 @@ const ConsultationPage: React.FC = () => {
 
         </main>
 
-      </div>
     </div>
   );
 };

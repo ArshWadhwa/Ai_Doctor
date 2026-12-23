@@ -10,6 +10,7 @@ Implements database-backed queue polling:
 """
 
 import logging
+from functools import lru_cache
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from typing import List, Dict, Any, Optional, Tuple
@@ -22,6 +23,31 @@ from scheduler.callbacks import sign_callback_payload
 logger = logging.getLogger(__name__)
 
 MISFIRE_THRESHOLD_MINUTES = 15
+
+@lru_cache(maxsize=2)
+def reminder_columns(db) -> Tuple[str, str]:
+    """Use the Supabase migrations, or the original backend/db/schema.sql layout."""
+    try:
+        db.table("reminders").select("scheduled_for").limit(0).execute()
+        return "scheduled_for", "completed"
+    except Exception as exc:
+        if getattr(exc, "code", None) not in ("42703", "PGRST204"):
+            raise
+        return "next_fire_at", "done"
+
+
+def save_reminder(db, chat_id, title, rule, target):
+    user = db.table("users").select("id").eq("telegram_chat_id", str(chat_id)).limit(1).execute()
+    if not user.data:
+        return False
+    column, _ = reminder_columns(db)
+    row = {"user_id": user.data[0]["id"], "title": title, "rrule": rule,
+           column: target.isoformat(), "status": "active"}
+    if column == "scheduled_for":
+        row["kind"] = "recurring" if rule else "once"
+    db.table("reminders").insert(row).execute()
+    return True
+
 
 def evaluate_due_reminder(
     reminder: Dict[str, Any],

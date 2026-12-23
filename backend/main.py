@@ -1,6 +1,9 @@
 from fastapi import FastAPI, Form, UploadFile, File, HTTPException, Query, BackgroundTasks, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
+import secrets
 import os
 import sys
 import uuid
@@ -15,7 +18,7 @@ import base64
 from datetime import datetime, timezone, timedelta
 import asyncio
 import re
-from supabase import create_client, Client
+from supabase import create_client
 from dotenv import load_dotenv
 
 # Ensure backend directory is in sys.path for direct or module execution
@@ -47,6 +50,8 @@ os.makedirs(AUDIO_DIR, exist_ok=True)
 # Set up logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
+# HTTP request URLs can include signed links, chat IDs and bot credentials.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 def cleanup_old_audio_files(max_age_seconds: int = 1800):
     """Clean up temporary audio files older than max_age_seconds (default 30 min)"""
@@ -63,7 +68,7 @@ def cleanup_old_audio_files(max_age_seconds: int = 1800):
         logger.debug(f"Audio cleanup warning: {e}")
 
 # Import existing modules
-from brain_of_doc import encode_image, analyze_image_with_query, analyze_text_only
+from brain_of_doc import analyze_image_with_query, analyze_text_only
 from voice_of_patient import transcribe_with_groq
 from voice_of_doctor import text_to_speech_elevenLabs
 
@@ -83,7 +88,9 @@ from tools.digest import build_morning_digest
 from tools.commands import handle_timezone_command, format_export_data, HELP_TEXT, PRIVACY_TEXT
 from tools.pharmacy import extract_bill_data, semantic_search_records, delete_all_user_data
 from scheduler.callbacks import sign_callback_payload, verify_callback_payload
-from scheduler.tick import evaluate_due_reminder, apply_snooze_action
+from scheduler.tick import reminder_columns
+from scheduler import companion
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from llm.telegram_agent import run_agent_turn, clear_history
 
 app = FastAPI(title="Medly - AI Medical Doctor API")
@@ -99,13 +106,6 @@ supabase_initialized = False
 
 if SUPABASE_URL and SUPABASE_KEY and SUPABASE_URL != "your_supabase_url":
     try:
-        # Remove proxy-related environment variables that might interfere
-        proxy_vars = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy']
-        for var in proxy_vars:
-            if var in os.environ:
-                del os.environ[var]
-        
-        from supabase import create_client
         supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
         supabase_initialized = True
         logger.info("Supabase client initialized successfully")
@@ -127,7 +127,7 @@ OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
 async def send_telegram_reply(chat_id: int, text: str, reply_markup: dict = None):
     """Deliver outbound message to user via Telegram Bot API"""
     if not chat_id or not TELEGRAM_BOT_TOKEN:
-        return
+        return False
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             payload = {
@@ -136,12 +136,14 @@ async def send_telegram_reply(chat_id: int, text: str, reply_markup: dict = None
             }
             if reply_markup:
                 payload["reply_markup"] = reply_markup
-            await client.post(
+            response = await client.post(
                 f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
                 json=payload
             )
-    except Exception as e:
-        logger.error(f"Error sending Telegram message to {chat_id}: {e}")
+            return response.is_success and response.json().get("ok") is True
+    except Exception:
+        logger.warning("Telegram delivery failed")
+        return False
 
 async def send_telegram_chat_action(chat_id: int, action: str = "typing"):
     """Send native Telegram chat action status indicator (e.g. 'typing', 'upload_photo')"""
@@ -154,7 +156,7 @@ async def send_telegram_chat_action(chat_id: int, action: str = "typing"):
                 json={"chat_id": chat_id, "action": action}
             )
     except Exception as e:
-        logger.debug(f"Chat action failed: {e}")
+        logger.debug("Chat action failed")
 
 async def handle_telegram_photo(chat_id: int, photos: list, caption: str = ""):
     """Download Telegram photo securely and analyze with medical vision guardrails"""
@@ -204,19 +206,19 @@ Clinical Answering Rules (STRICT):
 5. Empathize and clearly advise seeing an in-person physician or dermatologist for an accurate physical examination.
 6. Keep formatting clean, warm, and readable on a smartphone screen (2-3 short, friendly paragraphs). Avoid excessive markdown asterisks."""
 
-        raw_analysis = analyze_image_with_query(vision_prompt, encoded_image=encoded_image)
+        raw_analysis = await run_in_threadpool(analyze_image_with_query, vision_prompt, encoded_image=encoded_image)
         
         # Post-generation deterministic safety validator
         ctx = ValidationContext(is_medication_query=False, has_valid_source_id=False)
         val = validate_output(raw_analysis, ctx)
-        safe_response = val.sanitized_text if val.is_valid else raw_analysis
+        safe_response = val.sanitized_text if val.is_valid else "I could not safely interpret this image. Please have a healthcare professional review it."
 
         reply_msg = f"🩺 **Visual Health Analysis**\n\n{safe_response}"
         await send_telegram_reply(chat_id, reply_msg)
         logger.info(f"Delivered Telegram photo analysis to chat {chat_id}")
 
     except Exception as e:
-        logger.error(f"Error handling Telegram photo for {chat_id}: {e}")
+        logger.error("Telegram photo processing failed")
         await send_telegram_reply(chat_id, "I encountered an issue analyzing that image. Please ensure the photo is clear and well-lit, and try again.")
 
 async def answer_telegram_callback(callback_query_id: str, text: Optional[str] = None, show_alert: bool = False):
@@ -236,7 +238,7 @@ async def answer_telegram_callback(callback_query_id: str, text: Optional[str] =
                 json=payload
             )
     except Exception as e:
-        logger.error(f"Error answering Telegram callback query {callback_query_id}: {e}")
+        logger.error("Telegram callback failed")
 
 async def edit_telegram_message(chat_id: int, message_id: int, text: str, reply_markup: dict = None):
     """Edit an existing Telegram message in-place to update status and remove or change buttons"""
@@ -256,7 +258,7 @@ async def edit_telegram_message(chat_id: int, message_id: int, text: str, reply_
                 json=payload
             )
     except Exception as e:
-        logger.error(f"Error editing Telegram message {message_id} in {chat_id}: {e}")
+        logger.error("Telegram edit failed")
 
 # Get allowed origins from environment or use defaults
 ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000,https://aimedicaldoc.netlify.app").split(",")
@@ -283,14 +285,10 @@ additional_origins = [
 # Merge and deduplicate origins
 all_origins = list(set(ALLOWED_ORIGINS + additional_origins))
 
-print(f"Environment ALLOWED_ORIGINS: {os.getenv('ALLOWED_ORIGINS')}")
-print(f"Final allowed CORS origins: {all_origins}")
-
-# Configure CORS with regex support for any localhost/127.0.0.1 port and Netlify previews
 app.add_middleware(
     CORSMiddleware,
     allow_origins=all_origins,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?$|^https://.*\.netlify\.app$",
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?$",
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD"],
     allow_headers=["*"],
@@ -352,102 +350,59 @@ async def health_check():
         "status": "healthy",
         "service": "Medly Health AI API",
         "version": "1.0.0",
-        "database": "connected" if supabase_initialized else "disconnected",
-        "ai_engine": "operational" if bool(OPENROUTER_API_KEY) else "unconfigured",
+        "database": "configured" if supabase_initialized else "unconfigured",
+        "ai_engine": "configured" if OPENROUTER_API_KEY or os.getenv("GROQ_API_KEY") else "unconfigured",
         "timestamp": datetime.now().isoformat()
     }
 
 
 @app.post("/transcribe-audio")
-async def transcribe_audio(audio: UploadFile = File(...)):
+def transcribe_audio(audio: UploadFile = File(...)):
     """Transcribe audio to text using Groq API with size validation"""
-    temp_audio_path = None
+    content = audio.file.read(MAX_AUDIO_SIZE_BYTES + 1)
+    if len(content) > MAX_AUDIO_SIZE_BYTES:
+        raise HTTPException(status_code=413, detail="Audio exceeds 15 MB limit")
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded audio file is empty")
+    suffix = { "audio/webm": ".webm", "audio/mp4": ".mp4", "audio/mpeg": ".mp3",
+               "audio/ogg": ".ogg" }.get((audio.content_type or "").split(";")[0], ".wav")
     try:
-        content = await audio.read()
-        if len(content) > MAX_AUDIO_SIZE_BYTES:
-            raise HTTPException(
-                status_code=413, 
-                detail=f"Audio file exceeds maximum size of {MAX_AUDIO_SIZE_BYTES // (1024 * 1024)}MB"
-            )
-        if len(content) == 0:
-            raise HTTPException(status_code=400, detail="Uploaded audio file is empty")
-        
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as temp_audio:
+        with tempfile.NamedTemporaryFile(suffix=suffix) as temp_audio:
             temp_audio.write(content)
-            temp_audio_path = temp_audio.name
-        
-        transcription = transcribe_with_groq(
-            GROQ_API_KEY=os.environ.get("GROQ_API_KEY"),
-            audio_filepath=temp_audio_path,
-            stt_model="whisper-large-v3"
-        )
-        return {"transcription": transcription}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Audio transcription error: {e}")
-        raise HTTPException(status_code=500, detail="Transcription failed")
-    finally:
-        if temp_audio_path and os.path.exists(temp_audio_path):
-            try:
-                os.unlink(temp_audio_path)
-            except Exception:
-                pass
+            temp_audio.flush()
+            text = transcribe_with_groq(
+                GROQ_API_KEY=os.getenv("GROQ_API_KEY"),
+                audio_filepath=temp_audio.name,
+                stt_model="whisper-large-v3"
+            )
+    except Exception:
+        logger.warning("Speech provider unavailable")
+        raise HTTPException(status_code=502, detail="Transcription unavailable. Try again or type your symptoms.")
+    if not text or not text.strip():
+        raise HTTPException(status_code=422, detail="No speech detected. Please try again.")
+    return {"transcription": text.strip()}
+
+
+def _validated_summary(analysis: str) -> str:
+    cleaned = clean_medical_text(analysis)
+    if not cleaned:
+        raise HTTPException(status_code=502, detail="No summary was returned. Please try again.")
+    return validate_output(cleaned).sanitized_text
+
 
 @app.post("/analyze-image")
-async def analyze_image(
+def analyze_image(
     image: UploadFile = File(...),
-    transcription: str = ""
+    transcription: str = Form(""),
 ):
-    """Analyze medical image with optional audio transcription and size limits"""
-    temp_image_path = None
-    try:
-        if not image.content_type or image.content_type.lower() not in ALLOWED_IMAGE_TYPES:
-            raise HTTPException(status_code=400, detail="Invalid image type. Please upload a JPEG, PNG, or WebP image.")
-            
-        content = await image.read()
-        if len(content) > MAX_IMAGE_SIZE_BYTES:
-            raise HTTPException(
-                status_code=413, 
-                detail=f"Image file exceeds maximum size of {MAX_IMAGE_SIZE_BYTES // (1024 * 1024)}MB"
-            )
-        if len(content) == 0:
-            raise HTTPException(status_code=400, detail="Uploaded image is empty")
+    """Use the same validation and red-flag checks as a combined consultation."""
+    result = medical_consultation(image=image, audio=None, text_input=transcription,
+                                  user_id=None, include_audio=False, authorization=None)
+    return {"analysis": result["analysis"], "is_emergency": result.get("is_emergency", False)}
 
-        if transcription and len(transcription) > MAX_TEXT_INPUT_LENGTH:
-            transcription = transcription[:MAX_TEXT_INPUT_LENGTH]
-
-        file_ext = ".jpg"
-        if "png" in image.content_type.lower():
-            file_ext = ".png"
-        elif "webp" in image.content_type.lower():
-            file_ext = ".webp"
-
-        with tempfile.NamedTemporaryFile(delete=False, suffix=file_ext) as temp_image:
-            temp_image.write(content)
-            temp_image_path = temp_image.name
-        
-        full_prompt = system_prompt + transcription if transcription else system_prompt
-        analysis = analyze_image_with_query(
-            full_prompt,
-            "meta-llama/llama-4-scout-17b-16e-instruct",
-            encode_image(temp_image_path)
-        )
-        return {"analysis": clean_medical_text(analysis)}
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Image analysis error: {e}")
-        raise HTTPException(status_code=500, detail="Analysis failed")
-    finally:
-        if temp_image_path and os.path.exists(temp_image_path):
-            try:
-                os.unlink(temp_image_path)
-            except Exception:
-                pass
 
 @app.post("/text-to-speech")
-async def convert_text_to_speech(text_input: dict):
+def convert_text_to_speech(text_input: dict):
     """Convert text to speech using ElevenLabs or gTTS fallback with length limits"""
     try:
         text = text_input.get("text", "")
@@ -459,123 +414,73 @@ async def convert_text_to_speech(text_input: dict):
         
         cleanup_old_audio_files()
 
-        filename = f"tts_{uuid.uuid4().hex[:10]}.mp3"
+        filename = f"tts_{uuid.uuid4().hex}.mp3"
         output_path = os.path.join(AUDIO_DIR, filename)
         text_to_speech_elevenLabs(input_text=text, output_filepath=output_path)
         
         return FileResponse(
             path=output_path,
             media_type="audio/mpeg",
-            filename="doctor_response.mp3"
+            filename="doctor_response.mp3",
+            headers={"Cache-Control": "no-store"},
+            background=BackgroundTask(Path(output_path).unlink, missing_ok=True),
         )
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Text-to-speech error: {e}")
+        logger.warning("Text-to-speech generation failed")
         raise HTTPException(status_code=500, detail="TTS generation failed")
 
 @app.post("/medical-consultation")
-async def medical_consultation(
+def medical_consultation(
     image: UploadFile = File(None),
     audio: UploadFile = File(None),
     text_input: str = Form(None),
-    user_id: str = Form(None)
+    user_id: Optional[str] = Form(None),
+    include_audio: bool = Form(True),
+    authorization: Optional[str] = Header(None),
 ):
-    """Complete medical consultation with image, audio, or text"""
-    temp_audio_path = None
-    temp_image_path = None
-    
-    # Validate user_id format if provided
-    if user_id:
-        user_id = user_id.strip()
-        if not is_valid_uuid(user_id):
-            logger.warning("Unrecognized user_id format; omitting user association")
-            user_id = None
+    """Generate a summary. Only authenticated callers may request server-side storage."""
+    transcription = (text_input or "").strip()
+    if user_id is not None:
+        user_id = _verified_owner(user_id, authorization)
+    if not transcription and not audio and not image:
+        raise HTTPException(status_code=400, detail="Please provide text, voice or an image.")
+
+    if len(transcription) > MAX_TEXT_INPUT_LENGTH:
+        raise HTTPException(status_code=400, detail="Symptoms exceed 4000 characters.")
+    red_flag = check_red_flags(transcription) if transcription else None
+    if audio and not red_flag:
+        speech = transcribe_audio(audio)["transcription"]
+        transcription = "\n".join(filter(None, (transcription, speech)))
+        red_flag = check_red_flags(transcription)
+    if red_flag:
+        return {
+            "transcription": transcription,
+            "analysis": red_flag.emergency_message,
+            "is_emergency": True,
+            "red_flag_category": red_flag.category,
+            "audio_url": None,
+            "consultation_id": None,
+            "saved_to_database": False,
+        }
+    if len(transcription) > MAX_TEXT_INPUT_LENGTH:
+        raise HTTPException(status_code=400, detail="Combined symptoms exceed 4000 characters.")
 
     try:
-        transcription = ""
-        analysis = ""
-        
-        # ✅ Priority 1: Text input
-        if text_input:
-            if len(text_input) > MAX_TEXT_INPUT_LENGTH:
-                raise HTTPException(status_code=400, detail=f"Text input exceeds maximum limit of {MAX_TEXT_INPUT_LENGTH} characters")
-            transcription = text_input.strip()
-            logger.info("Text input received for consultation")
-        
-        # ✅ Priority 2: Audio transcription
-        elif audio:
-            try:
-                audio_content = await audio.read()
-                if len(audio_content) > MAX_AUDIO_SIZE_BYTES:
-                    raise HTTPException(status_code=413, detail=f"Audio exceeds size limit of {MAX_AUDIO_SIZE_BYTES // (1024 * 1024)}MB")
-                if len(audio_content) == 0:
-                    raise HTTPException(status_code=400, detail="Uploaded audio file is empty")
-
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".wav", mode='wb') as temp_audio:
-                    temp_audio.write(audio_content)
-                    temp_audio.flush()
-                    temp_audio_path = temp_audio.name
-                
-                transcription = transcribe_with_groq(
-                    GROQ_API_KEY=os.environ.get("GROQ_API_KEY"),
-                    audio_filepath=temp_audio_path,
-                    stt_model="whisper-large-v3"
-                )
-                logger.info("Audio transcription completed successfully")
-            except HTTPException:
-                raise
-            except Exception as audio_error:
-                logger.error(f"Audio transcription failed: {audio_error}")
-                raise HTTPException(status_code=400, detail="Audio transcription failed")
-            finally:
-                if temp_audio_path and os.path.exists(temp_audio_path):
-                    try:
-                        os.unlink(temp_audio_path)
-                    except Exception:
-                        pass
-        
-        # Spec v2: RED-FLAG GATE (runs first, always - zero LLM)
-        if transcription:
-            red_flag = check_red_flags(transcription)
-            if red_flag:
-                logger.warning(f"🚨 Red-flag triggered: {red_flag.category} on phrase: '{red_flag.matched_phrase}'")
-                return {
-                    "transcription": transcription,
-                    "analysis": red_flag.emergency_message,
-                    "is_emergency": True,
-                    "red_flag_category": red_flag.category,
-                    "audio_url": None,
-                    "consultation_id": None,
-                    "saved_to_database": False
-                }
-
         # Handle image analysis if provided
         if image:
             try:
                 if not image.content_type or image.content_type.lower() not in ALLOWED_IMAGE_TYPES:
                     raise HTTPException(status_code=400, detail="Invalid image type. Please upload a JPEG, PNG, or WebP image.")
                 
-                image_content = await image.read()
+                image_content = image.file.read(MAX_IMAGE_SIZE_BYTES + 1)
                 if len(image_content) > MAX_IMAGE_SIZE_BYTES:
                     raise HTTPException(status_code=413, detail=f"Image exceeds size limit of {MAX_IMAGE_SIZE_BYTES // (1024 * 1024)}MB")
                 if len(image_content) == 0:
                     raise HTTPException(status_code=400, detail="Uploaded image is empty")
 
-                file_ext = ".jpg"
-                if "png" in image.content_type.lower():
-                    file_ext = ".png"
-                elif "webp" in image.content_type.lower():
-                    file_ext = ".webp"
-                
-                with tempfile.NamedTemporaryFile(delete=False, suffix=file_ext, mode='wb') as temp_image:
-                    temp_image.write(image_content)
-                    temp_image.flush()
-                    temp_image_path = temp_image.name
-                
-                file_size = len(image_content)
-                logger.info(f"Analyzing image from: {temp_image_path} (size: {file_size} bytes, type: {image.content_type})")
-                
+                encoded_image = base64.b64encode(image_content).decode("ascii")
                 # Enhanced prompt - more specific about rejection criteria
                 medical_context = """
 
@@ -607,25 +512,13 @@ If the image shows ANY medical condition or symptom, provide your analysis norma
                     f"\n\nPatient's description: {transcription}" if transcription else ""
                 )
                 
-                # Try to encode the image
-                try:
-                    encoded_image = encode_image(temp_image_path)
-                    if not encoded_image:
-                        raise ValueError("Image encoding returned empty result")
-                    logger.info(f"✓ Image encoded successfully (base64 length: {len(encoded_image)})")
-                except Exception as encode_error:
-                    logger.error(f"✗ Image encoding failed: {encode_error}")
-                    raise HTTPException(status_code=400, detail=f"Failed to encode image. Please try a different image format: {str(encode_error)}")
-                
-                # Analyze the image
                 analysis = analyze_image_with_query(
-                    full_prompt,
-                    "meta-llama/llama-4-scout-17b-16e-instruct",
-                    encoded_image
+                    full_prompt, "meta-llama/llama-4-scout-17b-16e-instruct", encoded_image,
+                    mime_type=image.content_type.lower()
                 )
-                
-                logger.info(f"✓ Image analysis received: {analysis[:150]}...")
-                
+                if not analysis:
+                    raise HTTPException(status_code=502, detail="Image analysis unavailable. Please try again.")
+
                 # Improved non-medical detection - only flag if AI explicitly says it can't analyze
                 rejection_phrases = [
                     "cannot analyze this image as it does not show any medical condition",
@@ -650,64 +543,21 @@ If the image shows ANY medical condition or symptom, provide your analysis norma
                 has_obvious_non_medical = any(phrase in analysis_lower for phrase in obvious_non_medical)
                 
                 if is_rejected or has_obvious_non_medical:
-                    logger.warning(f"⚠ Non-medical image detected: {analysis[:100]}")
                     raise HTTPException(
                         status_code=400,
                         detail="This image does not appear to show a medical condition. Please upload an image showing symptoms, wounds, rashes, or health concerns for consultation."
                     )
                 
-                logger.info(f"✓ Image validated as medical content")
-                
             except HTTPException:
                 raise
-            except Exception as image_error:
-                logger.error(f"✗ Image analysis failed: {image_error}")
-                logger.error(f"   Error type: {type(image_error).__name__}")
-                logger.error(f"   Error details: {repr(image_error)}")
-                
-                # Provide more specific error message
-                error_msg = str(image_error)
-                if "invalid image data" in error_msg.lower():
-                    raise HTTPException(status_code=400, detail="The uploaded image format is not supported. Please try a JPEG or PNG image.")
-                else:
-                    raise HTTPException(status_code=500, detail=f"Image analysis failed: {str(image_error)}")
-            finally:
-                if temp_image_path and os.path.exists(temp_image_path):
-                    try:
-                        os.unlink(temp_image_path)
-                    except:
-                        pass
-        
-        # ✅ Handle text-only or voice-only consultation (no image)
-        elif transcription:
-            try:
-                # ✅ FIXED: Properly replace the placeholder with actual symptoms
-                full_prompt = voice_only_prompt.replace("[transcribed_symptoms]", transcription)
-                logger.info(f"✓ Formatted text-only prompt: {full_prompt[:200]}...")
-                
-                analysis = clean_medical_text(analyze_text_only(full_prompt))
-                logger.info(f"✓ Text/Voice-only analysis successful: {analysis[:100]}...")
-            except Exception as text_error:
-                logger.error(f"✗ Text analysis failed: {text_error}")
-                raise HTTPException(status_code=500, detail=f"Text analysis failed: {str(text_error)}")
-        
-        # Ensure analysis is sanitized of any asterisks and passes Output Validator
-        if analysis:
-            # Spec v2: Output Validator
-            validation_res = validate_output(analysis)
-            if not validation_res.is_valid:
-                logger.warning(f"Output validator flagged draft response: {validation_res.rejection_reasons}")
-                analysis = validation_res.sanitized_text
-            else:
-                analysis = clean_medical_text(analysis)
+            except Exception:
+                raise HTTPException(status_code=502, detail="Image analysis unavailable. Please try again.")
+        else:
+            full_prompt = voice_only_prompt.replace("[transcribed_symptoms]", transcription)
+            analysis = analyze_text_only(full_prompt)
 
-        # ✅ Updated validation
-        if not analysis and not transcription:
-            raise HTTPException(
-                status_code=400, 
-                detail="Please provide symptoms via text, voice recording, or medical image"
-            )
-        
+        analysis = _validated_summary(analysis)
+
         # Save consultation to database if Supabase is available
         consultation_id = None
         if supabase and user_id and analysis:
@@ -717,31 +567,25 @@ If the image shows ANY medical condition or symptom, provide your analysis norma
                     "transcription": transcription,
                     "analysis": analysis,
                     "created_at": datetime.now().isoformat(),
-                    "has_image": image is not None,
-                    "has_audio": audio is not None
+                    "consultation_type": "combined" if image and transcription else "image" if image else "voice",
+                    "status": "completed",
                 }
                 
                 result = supabase.table("consultations").insert(consultation_data).execute()
                 consultation_id = result.data[0].get("id") if result.data else None
-                logger.info(f"✓ Consultation saved to database. ID: {consultation_id}")
-            except Exception as db_error:
-                logger.error(f"✗ Failed to save consultation to database: {db_error}")
-                # Continue anyway - don't fail the consultation
-        else:
-            logger.warning(f"⚠ Consultation not saved - Supabase: {bool(supabase)}, UserID: {bool(user_id)}, Analysis: {bool(analysis)}")
-        
-        # Generate audio response
-        # Generate audio response
+            except Exception:
+                logger.warning("Consultation could not be saved")
+
+        # Web playback is requested on demand. Other clients retain the original default.
         audio_filename = None
-        if analysis:
+        if include_audio:
             try:
                 cleanup_old_audio_files()
-                audio_filename = f"response_{uuid.uuid4().hex[:10]}.mp3"
+                audio_filename = f"response_{uuid.uuid4().hex}.mp3"
                 full_audio_path = os.path.join(AUDIO_DIR, audio_filename)
                 text_to_speech_elevenLabs(input_text=analysis, output_filepath=full_audio_path)
-                logger.info(f"✓ Audio response generated: {audio_filename}")
             except Exception as tts_error:
-                logger.error(f"✗ Text-to-speech failed: {tts_error}")
+                logger.warning("Speech generation unavailable")
                 # Continue without audio - analysis is still valid
                 audio_filename = None
         
@@ -759,221 +603,103 @@ If the image shows ANY medical condition or symptom, provide your analysis norma
     
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error(f"✗ Medical consultation error: {e}")
-        logger.error(f"   Error type: {type(e).__name__}")
-        logger.error(f"   Error details: {repr(e)}")
-        raise HTTPException(status_code=500, detail=f"Consultation failed: {str(e)}")
+    except Exception:
+        logger.error("Consultation failed")
+        raise HTTPException(status_code=502, detail="Consultation unavailable. Please try again.")
+
 
 @app.get("/medical-consultation")
-async def medical_consultation_get(
+def medical_consultation_get(
     user_id: str = Query(..., description="User ID"),
-    limit: int = Query(10, ge=1, le=50, description="Number of records to fetch")
+    limit: int = Query(10, ge=1, le=50, description="Number of records to fetch"),
+    authorization: Optional[str] = Header(None),
 ):
     """Fetch medical consultation records scoped strictly to the requesting user"""
-    if not is_valid_uuid(user_id):
-        raise HTTPException(status_code=400, detail="Invalid user_id format")
-    
+    user_id = _verified_owner(user_id, authorization)
     try:
-        if not supabase or not supabase_initialized:
-            raise HTTPException(status_code=503, detail="Database not configured")
-        
         response = supabase.table("consultations").select("*").eq("user_id", user_id).order("created_at", desc=True).limit(limit).execute()
         return {"consultations": response.data or []}
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error fetching consultations: {e}")
+        logger.error("Consultation history query failed")
         raise HTTPException(status_code=500, detail="Error fetching consultations")
 
 # -------------------------
 # Health Insights API Endpoints
 # -------------------------
 def extract_meaningful_insights(consultations: List[Dict]) -> List[Dict]:
-    """Extract clinical conditions, practical recommendations, and precautions from consultation history"""
-    if not consultations:
-        return []
-    
-    insights = []
-    seen_issues = set()
-    
-    for c in consultations:
-        txt = (c.get("transcription") or "").lower()
-        analysis = clean_medical_text(c.get("analysis") or "")
-        cid = c.get("id") or str(uuid.uuid4())
-        created_at = c.get("created_at") or datetime.now().isoformat()
-        
-        issue = None
-        avoid = "Avoid self-medicating with unprescribed medications. Avoid strenuous physical stress."
-        urgency = "medium"
-        
-        if any(w in txt for w in ["peeth", "back", "lumbar", "spine", "kamar"]):
-            issue = "Lumbar Strain & Musculoskeletal Back Pain"
-            avoid = "Avoid prolonged sitting on unsupported surfaces (like beds or soft couches). Avoid sudden bending or heavy lifting."
-            urgency = "high" if any(w in txt for w in ["bahut", "severe", "zyada", "bad"]) else "medium"
-        elif any(w in txt for w in ["headache", "sir dard", "migraine", "head"]):
-            issue = "Recurrent Tension Headache & Screen Strain"
-            avoid = "Avoid continuous screen time without 20-20-20 breaks. Avoid skipping meals and dehydration."
-            urgency = "medium"
-        elif any(w in txt for w in ["cough", "cold", "fever", "chills", "throat", "gala"]):
-            issue = "Upper Respiratory Viral Infection & Fever"
-            avoid = "Avoid cold drinks, chilling exposure, and strenuous workouts during active fever."
-            urgency = "high" if "fever" in txt else "medium"
-        elif any(w in txt for w in ["chest", "breath", "saans"]):
-            issue = "Cardiorespiratory Monitoring"
-            avoid = "Avoid physical overexertion. Seek emergency medical care immediately if shortness of breath worsens."
-            urgency = "high"
-        elif any(w in txt for w in ["stomach", "pet", "acidity", "nausea", "vomit", "gas"]):
-            issue = "Gastrointestinal Irritation & Acidity"
-            avoid = "Avoid oily, spicy meals, lying down immediately after eating, and excess caffeine."
-            urgency = "medium"
-        else:
-            m = re.search(r'([A-Za-z\s]{4,35}\([A-Z0-9\.\-]+\))', analysis)
-            if m:
-                issue = m.group(1).strip()
-            elif txt:
-                clean_symptom = re.sub(r'[^a-zA-Z0-9\s]', '', txt).strip()
-                issue = (clean_symptom[:40] + ("..." if len(clean_symptom) > 40 else "")).title()
-            else:
-                issue = "Clinical Medical Consultation"
-        
-        if issue in seen_issues:
+    """Group repeated notes without assigning a diagnosis from symptom keywords."""
+    by_note = {}
+    for record in consultations:
+        symptoms = (record.get("transcription") or "").strip()
+        # Preserve the most recent record. Image-only visits are separate events.
+        key = " ".join(symptoms.casefold().split()) or record.get("id") or str(uuid.uuid4())
+        if key in by_note:
+            by_note[key]["consultation_count"] += 1
             continue
-        seen_issues.add(issue)
-        
-        sentences = [s.strip() for s in re.split(r'[.!?\n]+', analysis) if len(s.strip()) > 30]
-        advice_candidates = [s for s in sentences if any(k in s.lower() for k in [
-            'recommend', 'rest', 'doctor', 'treatment', 'water', 'hydration',
-            'support', 'posture', 'relief', 'care', 'compress', 'medicine'
-        ])]
-        advice = advice_candidates[0] if advice_candidates else (sentences[0] if sentences else "Follow up with a healthcare provider for ongoing assessment.")
+        summary = clean_medical_text(record.get("analysis") or "")
+        by_note[key] = {
+            "id": record.get("id") or str(uuid.uuid4()),
+            "issue": (symptoms[:65] + ("…" if len(symptoms) > 65 else "")) or "Image consultation",
+            "advice": summary or "No summary was saved for this consultation.",
+            "full_advice": summary,
+            "symptoms": symptoms,
+            "avoid": "",
+            "urgency": "high" if check_red_flags(symptoms) else None,
+            "consultation_count": 1,
+            "created_at": record.get("created_at"),
+        }
+    return list(by_note.values())[:5]
 
-        recurrence = sum(1 for other in consultations if issue[:8].lower() in (other.get("transcription") or "").lower() or issue[:8].lower() in (other.get("analysis") or "").lower())
-        
-        insights.append({
-            "id": cid,
-            "issue": issue,
-            "advice": advice,
-            "full_advice": analysis if analysis else advice,
-            "symptoms": c.get("transcription") or "",
-            "avoid": avoid,
-            "urgency": urgency,
-            "consultation_count": max(1, recurrence),
-            "created_at": created_at
-        })
-        
-        if len(insights) >= 5:
-            break
-            
-    return insights
+
+def _verified_owner(requested_id: str, authorization: Optional[str]) -> str:
+    user_id = _require_user_id(authorization)
+    if requested_id != user_id:
+        raise HTTPException(status_code=403, detail="Account does not match this session")
+    return user_id
+
+
+def _recent_history(user_id: str) -> List[Dict]:
+    try:
+        res = (supabase.table("consultations").select("id,created_at,transcription,analysis")
+               .eq("user_id", user_id).order("created_at", desc=True).limit(10).execute())
+        return res.data or []
+    except Exception:
+        logger.warning("Health history query failed")
+        raise HTTPException(status_code=503, detail="History is temporarily unavailable")
+
 
 @app.get("/api/health-insights/{user_id}")
-async def get_health_insights_from_consultations(user_id: str):
-    """Get personalized health insights and precautions from consultation history"""
-    # Clinical baseline guidelines when no prior records exist or user is in demo/guest mode
-    baseline_insights = [
-        {
-            "id": "baseline-1",
-            "issue": "Consultation History & Longitudinal Tracking",
-            "advice": "Complete your first consultation. Medly will automatically extract diagnosis timelines, recurrence rates, and personalized care plans.",
-            "avoid": "Avoid relying solely on general search queries when experiencing acute or worsening symptoms.",
-            "urgency": "low",
-            "consultation_count": 0,
-            "created_at": datetime.now().isoformat()
-        },
-        {
-            "id": "baseline-2",
-            "issue": "Ergonomics & Workstation Posture",
-            "advice": "Ensure lower lumbar support when sitting for long periods. Take a 2-minute posture break every 45 minutes to prevent spinal fatigue.",
-            "avoid": "Avoid sitting unsupported on beds or soft couches for longer than 30 minutes while working on a laptop.",
-            "urgency": "medium",
-            "consultation_count": 0,
-            "created_at": datetime.now().isoformat()
-        }
-    ]
-
-    if not is_valid_uuid(user_id):
-        # Graceful fallback for non-UUID demo/test accounts instead of HTTP 400
+def get_health_insights_from_consultations(user_id: str, authorization: Optional[str] = Header(None)):
+    consultations = _recent_history(_verified_owner(user_id, authorization))
+    if consultations:
         return {
-            "insights": baseline_insights,
-            "consultation_count": 0,
-            "source": "baseline_guidelines"
+            "insights": extract_meaningful_insights(consultations),
+            "consultation_count": len(consultations),
+            "source": "extracted_from_consultations",
         }
+    return {"insights": [], "consultation_count": 0, "source": "empty"}
 
-    try:
-        if supabase and supabase_initialized:
-            try:
-                res = supabase.table("consultations").select("*").eq("user_id", user_id).order("created_at", desc=True).limit(10).execute()
-                consultations = res.data or []
-                
-                if consultations:
-                    insights = extract_meaningful_insights(consultations)
-                    return {
-                        "insights": insights,
-                        "consultation_count": len(consultations),
-                        "source": "extracted_from_consultations"
-                    }
-            except Exception as db_err:
-                logger.error(f"Error querying consultations for insights: {db_err}")
-        
-        return {
-            "insights": baseline_insights,
-            "consultation_count": 0,
-            "source": "baseline_guidelines"
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Health insights error: {e}")
-        return {"insights": baseline_insights, "consultation_count": 0, "error": str(e), "source": "baseline_guidelines"}
 
 @app.post("/api/health-insights")
-async def generate_health_insights_from_consultations(request: dict):
-    """Generate or refresh health insights from consultation data"""
-    try:
-        user_id = (request.get("user_id") or "").strip()
-        if not user_id or not is_valid_uuid(user_id):
-            return await get_health_insights_from_consultations(user_id or "default")
-            
-        if supabase and supabase_initialized:
-            res = supabase.table("consultations").select("*").eq("user_id", user_id).order("created_at", desc=True).limit(10).execute()
-            consultations = res.data or []
-            if consultations:
-                insights = extract_meaningful_insights(consultations)
-                return {
-                    "insights": insights,
-                    "consultation_count": len(consultations),
-                    "source": "extracted_from_consultations"
-                }
-                
-        return await get_health_insights_from_consultations(user_id)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Health insights generation error: {e}")
-        return await get_health_insights_from_consultations("default")
+def generate_health_insights_from_consultations(request: dict, authorization: Optional[str] = Header(None)):
+    return get_health_insights_from_consultations(request.get("user_id"), authorization)
+
 
 @app.post("/api/health-insights/chat")
-async def health_insights_chat(request: dict):
-    """AI Clinical Assistant that answers questions dynamically based on past consultations or clinical guidance"""
+def health_insights_chat(request: dict, authorization: Optional[str] = Header(None)):
+    user_id = _verified_owner(request.get("user_id"), authorization)
+    message = request.get("message")
+    if not isinstance(message, str) or not message.strip():
+        raise HTTPException(status_code=400, detail="Message is required")
+    if len(message) > MAX_CHAT_MESSAGE_LENGTH:
+        raise HTTPException(status_code=400, detail="Message exceeds 1000 characters")
+    red_flag = check_red_flags(message)
+    if red_flag:
+        return {"reply": red_flag.emergency_message, "is_emergency": True}
+    consultations = _recent_history(user_id)
     try:
-        user_id = (request.get("user_id") or "").strip()
-        message = (request.get("message") or "").strip()
-        
-        if not message:
-            raise HTTPException(status_code=400, detail="Message is required")
-            
-        if len(message) > MAX_CHAT_MESSAGE_LENGTH:
-            message = message[:MAX_CHAT_MESSAGE_LENGTH]
-            
-        consultations = []
-        if user_id and is_valid_uuid(user_id) and supabase and supabase_initialized:
-            try:
-                res = supabase.table("consultations").select("created_at, transcription, analysis").eq("user_id", user_id).order("created_at", desc=True).limit(10).execute()
-                consultations = res.data or []
-            except Exception as db_err:
-                logger.error(f"Error fetching consultations for chat: {db_err}")
-                
         if not consultations:
             # Answer clinical inquiry with evidence-based guidance and remedies
             prompt = f"""You are Medly Health Assistant, an empathetic, intelligent clinical AI assistant.
@@ -986,7 +712,7 @@ Clinical Rules:
 1. When asked about remedies or precautions (e.g. for back pain, headache, cough), list specific, actionable precautions, ergonomic adjustments, and relief steps.
 2. Be concise, clear, and professional.
 3. Do NOT use markdown bold asterisks (**) in your output, keep text clean and readable."""
-            reply = clean_medical_text(analyze_text_only(prompt))
+            reply = _validated_summary(analyze_text_only(prompt))
             return {"reply": reply}
             
         history_lines = []
@@ -1014,26 +740,24 @@ Clinical Answering Rules:
 4. Do NOT use markdown bold asterisks (**) in your output, keep text clean and readable.
 5. If they ask about something not recorded in their history, clearly clarify that it is not present in their past consultations, but provide safe general guidance."""
 
-        reply = clean_medical_text(analyze_text_only(prompt))
+        reply = _validated_summary(analyze_text_only(prompt))
         return {"reply": reply}
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Health insights chat error: {e}")
-        return {"reply": "Sorry, I encountered an issue accessing your records. Please try again."}
+        logger.error("Health insights chat failed")
+        raise HTTPException(status_code=502, detail="Assistant unavailable. Please try again.")
 
 @app.delete("/api/health-insights/{insight_id}")
-async def delete_health_insight(insight_id: str, user_id: str = Query(...)):
-    """Delete a specific health insight - simplified version"""
-    if not is_valid_uuid(user_id):
-        raise HTTPException(status_code=400, detail="Invalid user_id format")
-
+def delete_health_insight(insight_id: str, user_id: str = Query(...), authorization: Optional[str] = Header(None)):
+    _verified_owner(user_id, authorization)
     return {
         "message": "Insight removed from current session. Generate new insights to refresh.",
         "database_configured": bool(supabase)
     }
 
-@app.api_route("/download-audio/{filename}", methods=["GET", "HEAD"])
+@app.get("/download-audio/{filename}")
+@app.head("/download-audio/{filename}")
 async def download_audio(filename: str):
     """Download generated audio file safely with strict path-traversal prevention"""
     # Strict regex: only alphanumeric, hyphen, underscore + .mp3 extension
@@ -1045,13 +769,14 @@ async def download_audio(filename: str):
     path_in_dir = os.path.realpath(os.path.join(real_audio_dir, safe_name))
     
     # Path traversal validation: canonical path must start with real_audio_dir
-    if not path_in_dir.startswith(real_audio_dir) or not os.path.isfile(path_in_dir):
+    if os.path.dirname(path_in_dir) != real_audio_dir or not os.path.isfile(path_in_dir) or datetime.now().timestamp() - os.path.getmtime(path_in_dir) > 1800:
         raise HTTPException(status_code=404, detail="Audio file not found")
         
     return FileResponse(
         path=path_in_dir,
         media_type="audio/mpeg",
-        filename="doctor_response.mp3"
+        filename="doctor_response.mp3",
+        headers={"Cache-Control": "no-store"},
     )
 
 # -------------------------
@@ -1122,8 +847,9 @@ def _toggle_supabase_keepalive(force: bool = False) -> Optional[bool]:
         return None
 
 
-@app.api_route("/keepalive", methods=["GET", "POST"])
-async def keepalive_ping():
+@app.get("/keepalive")
+@app.post("/keepalive")
+def keepalive_ping():
     """Toggle the single Supabase keepalive row (true <-> false) to prevent inactivity pause."""
     toggled = _toggle_supabase_keepalive(force=True)
     return {
@@ -1133,100 +859,45 @@ async def keepalive_ping():
     }
 
 
-@app.api_route("/tick", methods=["GET", "POST"])
-async def cron_tick():
-    """
-    Spec v2 External Cron Tick Endpoint.
-    Pings Supabase, keeps backend warm, and dispatches due reminders from the DB queue.
-    """
-    logger.info("Cron /tick received - processing due queue and keeping service warm")
-    db_active = False
-    dispatched = 0
-    if supabase and supabase_initialized:
-        try:
-            now_iso = datetime.now(timezone.utc).isoformat()
-            due_res = (
-                supabase.table("reminders")
-                .select("id, user_id, title, rrule, next_fire_at")
-                .eq("status", "active")
-                .lte("next_fire_at", now_iso)
-                .limit(25)
-                .execute()
-            )
-            db_active = True
-            for rem in due_res.data or []:
-                try:
-                    u_res = supabase.table("users").select("telegram_chat_id").eq("id", rem["user_id"]).limit(1).execute()
-                    chat_id = u_res.data[0].get("telegram_chat_id") if u_res.data else None
-                    next_fire_dt = datetime.now(timezone.utc) + timedelta(days=1)
-                    rrule_str = str(rem.get("rrule") or "")
-                    is_recurring = "FREQ=DAILY" in rrule_str or "UNTIL=" in rrule_str
-                    course_finished = False
-                    if "UNTIL=" in rrule_str:
-                        try:
-                            until_iso = rrule_str.split("UNTIL=", 1)[1].split(";", 1)[0].strip()
-                            until_dt = datetime.fromisoformat(until_iso.replace("Z", "+00:00"))
-                            if next_fire_dt > until_dt:
-                                course_finished = True
-                        except Exception:
-                            pass
+@app.get("/tick")
+@app.post("/tick")
+async def cron_tick(x_tick_secret: Optional[str] = Header(None)):
+    secret = os.getenv("TICK_SECRET")
+    if secret and not secrets.compare_digest(secret.encode(), (x_tick_secret or "").encode()):
+        raise HTTPException(403, "Invalid scheduler token")
+    if os.getenv("TELEGRAM_REMINDERS_ENABLED", "true").strip().lower() in ("false", "0", "no", "off"):
+        return {"status": "disabled", "timestamp": companion.utcnow().isoformat(),
+                "supabase_pinged": False, "dispatched_reminders": 0, "failed_attempts": 0}
+    if not supabase_initialized:
+        raise HTTPException(503, "Reminder storage unavailable")
+    column, completed = await run_in_threadpool(reminder_columns, supabase)
+    now = companion.utcnow().isoformat()
+    due = await run_in_threadpool(
+        supabase.table("reminders").select(f"id,user_id,rrule,purpose,schedule_zone,{column}")
+        .eq("status","active").lte(column,now).lte("lease_until",now).order(column).limit(25).execute)
+    slots = asyncio.Semaphore(5)
 
-                    if chat_id:
-                        label = f"{rem['title']} (Final dose of your course 🎉)" if (is_recurring and course_finished) else rem["title"]
-                        await dispatch_scheduled_reminder(int(chat_id), label, 0)
-                        dispatched += 1
+    async def deliver(rem):
+        async with slots:
+            try:
+                job = await run_in_threadpool(companion.claim, supabase, rem, column, completed)
+                if not job:
+                    return 0
+                chat, message, markup, identifier, lease, advance = job
+                if await send_telegram_reply(chat, message, markup):
+                    await run_in_threadpool(companion.settle, supabase, rem["id"], lease, advance, identifier)
+                    return 1
+                # The lease expires even on a process crash. Retry on the next eligible tick.
+                logger.warning("Telegram delivery not acknowledged for %s", rem["id"])
+            except Exception:
+                logger.warning("Reminder delivery failed for %s", rem["id"])
+            return -1
 
-                    if is_recurring and not course_finished:
-                        supabase.table("reminders").update({"next_fire_at": next_fire_dt.isoformat()}).eq("id", rem["id"]).execute()
-                    else:
-                        supabase.table("reminders").update({"status": "completed"}).eq("id", rem["id"]).execute()
-                        if chat_id and is_recurring and course_finished:
-                            check_markup = {
-                                "inline_keyboard": [[
-                                    {"text": "Yes, Course Ended ✅", "callback_data": "rem_course_ended"},
-                                    {"text": "Keep Reminding 🔁", "callback_data": "rem_keep_active"},
-                                ]]
-                            }
-                            await send_telegram_reply(
-                                int(chat_id),
-                                f"💊 Course Check-in\n\n🎯 Action: {rem['title']}\nIt looks like your prescription course may have ended today. Have you finished this medication?",
-                                check_markup,
-                            )
-                except Exception as rem_err:
-                    logger.warning(f"Failed dispatching due reminder {rem.get('id')}: {rem_err}")
-        except Exception as e:
-            logger.debug(f"Tick Supabase keepalive/queue check: {e}")
-        _toggle_supabase_keepalive(force=False)
+    sent = await asyncio.gather(*(deliver(row) for row in due.data or []))
+    failures = sent.count(-1)
+    return {"status": "retrying" if failures else "ok", "timestamp": now, "supabase_pinged": True,
+            "dispatched_reminders": sent.count(1), "failed_attempts": failures}
 
-    return {
-        "status": "ok",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "supabase_pinged": db_active,
-        "dispatched_reminders": dispatched,
-    }
-
-async def dispatch_scheduled_reminder(chat_id: int, title: str, delay_seconds: float):
-    """Wait for scheduled delay and actively deliver the reminder message with interactive callback buttons to Telegram"""
-    try:
-        if delay_seconds > 0:
-            await asyncio.sleep(delay_seconds)
-        reminder_msg = f"⏰ Scheduled Health Reminder\n\n🎯 Action: {title}\n💡 Time to complete your scheduled health routine!"
-        markup = {
-            "inline_keyboard": [
-                [
-                    {"text": "Done ✅", "callback_data": "rem_done"},
-                    {"text": "Snooze 15m ⏳", "callback_data": "rem_snooze_15"},
-                    {"text": "Skip ❌", "callback_data": "rem_skip"}
-                ],
-                [
-                    {"text": "Course Ended / Stop Alerts 🛑", "callback_data": "rem_course_ended"}
-                ]
-            ]
-        }
-        await send_telegram_reply(chat_id, reminder_msg, markup)
-        logger.info(f"Delivered scheduled reminder '{title}' to Telegram chat {chat_id}")
-    except Exception as e:
-        logger.error(f"Error dispatching reminder to {chat_id}: {e}")
 
 async def process_telegram_update(update: dict):
     """
@@ -1234,144 +905,40 @@ async def process_telegram_update(update: dict):
     Processes message through:
     1. Interactive Callback Handling (Done, Snooze, Skip) - with toast feedback and in-place card updates
     2. Red-Flag Gate (Rules, No LLM)
-    3. Command Dispatcher (/timezone, /export, /help, /privacy, /start link_user_*)
+    3. Command Dispatcher (/timezone, /export, /help, /privacy, /start link_*)
     4. Router LLM & Grounded Feature Tools (F1, F2, F3)
     5. Conversational AI Health Companion (Groq/OpenRouter with Safety Validator)
     """
     # 0. Handle interactive callback buttons (from delivered reminders)
     callback_query = update.get("callback_query")
     if callback_query:
+        chat = (callback_query.get("message") or {}).get("chat", {})
+        if chat.get("type") != "private" or chat.get("id") != callback_query.get("from", {}).get("id"):
+            return
         cb_id = callback_query.get("id")
         cb_data = callback_query.get("data", "")
         cb_msg = callback_query.get("message", {})
         cb_chat = cb_msg.get("chat", {}).get("id")
         cb_msg_id = cb_msg.get("message_id")
-        cb_msg_text = cb_msg.get("text", "")
-
-        # Extract task title from message card
-        task_title = "Health Routine"
-        for line in cb_msg_text.splitlines():
-            clean_l = line.strip()
-            if clean_l.startswith("🎯 Action:"):
-                task_title = clean_l.replace("🎯 Action:", "").strip()
-                break
-            if clean_l and not clean_l.startswith("⏰") and not clean_l.startswith("💡") and "Reminder" not in clean_l and "Time to complete" not in clean_l:
-                task_title = clean_l
-                break
 
         if cb_chat and cb_id:
-            now_time = datetime.now().strftime("%I:%M %p")
             empty_markup = {"inline_keyboard": []}
-
-            if cb_data in ["rem_done", "done"]:
-                await answer_telegram_callback(cb_id, text="Marked as done! Great job! 🎉")
-                if cb_msg_id:
-                    updated_card = (
-                        f"✅ Task Completed!\n\n"
-                        f"🎯 Action: {task_title}\n"
-                        f"⏰ Completed at: {now_time}\n\n"
-                        f"Awesome job staying consistent with your health habits! 🌟"
-                    )
-                    await edit_telegram_message(cb_chat, cb_msg_id, updated_card, reply_markup=empty_markup)
-                else:
-                    await send_telegram_reply(cb_chat, f"✅ Marked as Done: {task_title}! Great job.")
-
-            elif cb_data in ["rem_snooze_15", "snooze_15m"]:
-                await answer_telegram_callback(cb_id, text="Snoozed for 15 minutes ⏳")
-                snooze_time = (datetime.now() + timedelta(minutes=15)).strftime("%I:%M %p")
-                if cb_msg_id:
-                    updated_card = (
-                        f"⏳ Task Snoozed (15m)\n\n"
-                        f"🎯 Action: {task_title}\n"
-                        f"⏰ Next alert at: {snooze_time}\n\n"
-                        f"Taking a quick pause—I'll check back in with you shortly!"
-                    )
-                    await edit_telegram_message(cb_chat, cb_msg_id, updated_card, reply_markup=empty_markup)
-                asyncio.create_task(dispatch_scheduled_reminder(cb_chat, task_title, 15 * 60))
-
-            elif cb_data in ["rem_skip", "skip"]:
-                await answer_telegram_callback(cb_id, text="Task skipped ❌")
-                if cb_msg_id:
-                    updated_card = (
-                        f"⏭️ Task Skipped\n\n"
-                        f"🎯 Action: {task_title}\n"
-                        f"⏰ Skipped at: {now_time}\n\n"
-                        f"No worries at all—consistency is a journey! We'll catch the next routine. 💪"
-                    )
-                    await edit_telegram_message(cb_chat, cb_msg_id, updated_card, reply_markup=empty_markup)
-
-            elif cb_data == "rem_course_ended":
-                await answer_telegram_callback(cb_id, text="Course marked complete — alerts stopped 🛑")
-                clean_title = task_title.replace("(Final dose of your course 🎉)", "").strip()
-                if supabase and supabase_initialized:
-                    try:
-                        u_res = supabase.table("users").select("id").eq("telegram_chat_id", str(cb_chat)).limit(1).execute()
-                        if u_res.data:
-                            uid = u_res.data[0]["id"]
-                            active_rems = supabase.table("reminders").select("id, title").eq("user_id", uid).eq("status", "active").execute()
-                            for r in active_rems.data or []:
-                                if clean_title.lower() in (r.get("title") or "").lower() or (r.get("title") or "").lower() in clean_title.lower():
-                                    supabase.table("reminders").update({"status": "completed"}).eq("id", r["id"]).execute()
-                    except Exception as err:
-                        logger.warning(f"Failed stopping reminder on callback: {err}")
-                if cb_msg_id:
-                    updated_card = (
-                        f"🛑 Course Ended — Alerts Stopped\n\n"
-                        f"🎯 Action: {clean_title}\n\n"
-                        f"No further alerts will be sent for this medication. Hope you're feeling much better!"
-                    )
-                    await edit_telegram_message(cb_chat, cb_msg_id, updated_card, reply_markup=empty_markup)
-
-            elif cb_data == "rem_keep_active":
-                await answer_telegram_callback(cb_id, text="Extended for 1 more day 🔁")
-                clean_title = task_title.replace("(Final dose of your course 🎉)", "").strip()
-                if supabase and supabase_initialized:
-                    try:
-                        u_res = supabase.table("users").select("id").eq("telegram_chat_id", str(cb_chat)).limit(1).execute()
-                        if u_res.data:
-                            uid = u_res.data[0]["id"]
-                            next_day = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
-                            rems = supabase.table("reminders").select("id, title").eq("user_id", uid).execute()
-                            for r in rems.data or []:
-                                if clean_title.lower() in (r.get("title") or "").lower() or (r.get("title") or "").lower() in clean_title.lower():
-                                    supabase.table("reminders").update({"status": "active", "next_fire_at": next_day}).eq("id", r["id"]).execute()
-                    except Exception as err:
-                        logger.warning(f"Failed extending reminder on callback: {err}")
-                if cb_msg_id:
-                    updated_card = (
-                        f"🔁 Reminders Extended\n\n"
-                        f"🎯 Action: {clean_title}\n\n"
-                        f"Got it—I'll keep reminding you tomorrow too."
-                    )
-                    await edit_telegram_message(cb_chat, cb_msg_id, updated_card, reply_markup=empty_markup)
-
-            elif cb_data == "rem_stop_all_old":
-                await answer_telegram_callback(cb_id, text="Previous medication alerts stopped 🛑")
-                if supabase and supabase_initialized:
-                    try:
-                        u_res = supabase.table("users").select("id").eq("telegram_chat_id", str(cb_chat)).limit(1).execute()
-                        if u_res.data:
-                            supabase.table("reminders").update({"status": "completed"}).eq("user_id", u_res.data[0]["id"]).eq("status", "active").execute()
-                    except Exception as err:
-                        logger.warning(f"Failed stopping old reminders: {err}")
-                if cb_msg_id:
-                    await edit_telegram_message(
-                        cb_chat,
-                        cb_msg_id,
-                        "🛑 Previous medication reminders stopped.\n\nJust ask me \"remind me of my new meds\" whenever you want alerts for your new prescription!",
-                        reply_markup=empty_markup,
-                    )
-
-            elif cb_data == "rem_keep_both":
-                await answer_telegram_callback(cb_id, text="Keeping existing reminders active ✅")
-                if cb_msg_id:
-                    await edit_telegram_message(
-                        cb_chat,
-                        cb_msg_id,
-                        "✅ Got it — keeping your existing reminders active alongside your new prescription.",
-                        reply_markup=empty_markup,
-                    )
-
+            if cb_data.startswith("m:"):
+                try:
+                    result = await run_in_threadpool(companion.respond, supabase, cb_chat, cb_data)
+                except Exception:
+                    await answer_telegram_callback(cb_id, text="Could not save. Please try again.")
+                    return
+                if not result:
+                    await answer_telegram_callback(cb_id, text="Already handled or expired.")
+                    return
+                await answer_telegram_callback(cb_id, text="Medly")
+                if isinstance(result, tuple):
+                    await send_telegram_reply(cb_chat, *result)
+                elif cb_msg_id:
+                    await edit_telegram_message(cb_chat, cb_msg_id, result, reply_markup=empty_markup)
+            elif cb_data.startswith("rem_") or cb_data in ("done","skip","snooze_15m"):
+                await answer_telegram_callback(cb_id, text="Old card. Use /reminders to see current alerts.")
             elif cb_data == "confirm_delete_all_data":
                 await answer_telegram_callback(cb_id, text="Deleting your data...")
                 clear_history(cb_chat)
@@ -1379,12 +946,12 @@ async def process_telegram_update(update: dict):
                 if supabase and supabase_initialized:
                     u_res = supabase.table("users").select("id").eq("telegram_chat_id", str(cb_chat)).limit(1).execute()
                     if u_res.data:
-                        delete_all_user_data(supabase, u_res.data[0]["id"])
-                        deleted = True
+                        result = await run_in_threadpool(delete_all_user_data, supabase, u_res.data[0]["id"])
+                        deleted = result.get("deleted", False)
                 status_text = (
                     "🗑️ All your Medly records, pharmacy bills, reminders, and chat history have been permanently deleted."
                     if deleted else
-                    "🗑️ Your Telegram chat history has been cleared. No linked web account records were found."
+                    "Medly chat memory cleared. Web record deletion could not be confirmed. Check your dashboard."
                 )
                 if cb_msg_id:
                     await edit_telegram_message(cb_chat, cb_msg_id, status_text, reply_markup=empty_markup)
@@ -1399,7 +966,7 @@ async def process_telegram_update(update: dict):
 
     message = update.get("message") or update.get("edited_message") or {}
     chat_id = message.get("chat", {}).get("id")
-    if not chat_id:
+    if not chat_id or message.get("chat", {}).get("type") != "private" or message.get("from", {}).get("id") != chat_id:
         return
 
     text = (message.get("text") or message.get("caption") or "").strip()
@@ -1416,7 +983,7 @@ async def process_telegram_update(update: dict):
     if text:
         red_flag = check_red_flags(text)
         if red_flag:
-            logger.warning(f"🚨 Telegram Red-flag hit: {red_flag.category} for chat {chat_id}")
+            logger.info("Telegram safety response selected")
             await send_telegram_reply(chat_id, red_flag.emergency_message)
             return
 
@@ -1431,74 +998,15 @@ async def process_telegram_update(update: dict):
         cmd = parts[0].lower()
         if cmd == "/start":
             clear_history(chat_id)
-            # Check for account linking token: /start link_user_<uuid>
-            if len(parts) > 1 and parts[1].startswith("link_user_"):
-                uid = parts[1].replace("link_user_", "").strip()
-                if supabase and supabase_initialized and is_valid_uuid(uid):
-                    try:
-                        # Free this chat_id from any previously linked account first (UNIQUE constraint)
-                        supabase.table("users").update({"telegram_chat_id": None}).eq("telegram_chat_id", str(chat_id)).execute()
-                        existing = supabase.table("users").select("id").eq("id", uid).limit(1).execute()
-                        if existing.data:
-                            supabase.table("users").update({
-                                "telegram_chat_id": str(chat_id),
-                                "telegram_notifications_enabled": True,
-                            }).eq("id", uid).execute()
-                        else:
-                            supabase.table("users").insert({
-                                "id": uid,
-                                "email": f"{uid}@medly.local",
-                                "telegram_chat_id": str(chat_id),
-                                "telegram_notifications_enabled": True,
-                            }).execute()
-                        link_msg = "🎉 Medly Account Linked! Your Telegram chat is now synchronized with your web health dashboard and pharmacy history."
-                    except Exception as e:
-                        logger.error(f"Failed to link Supabase user {uid}: {e}")
-                        link_msg = f"⚠️ Could not link account automatically ({e}). Please try again from your Dashboard."
-                else:
-                    link_msg = f"✅ Telegram registered (Chat ID: {chat_id}) with Medly Companion. Welcome!"
-                await send_telegram_reply(chat_id, link_msg)
+            if len(parts) > 1 and parts[1].startswith("link_"):
+                linked = await run_in_threadpool(_consume_link, parts[1][5:], chat_id)
+                await send_telegram_reply(chat_id, "Medly account connected." if linked else
+                                          "Link invalid or expired. Tap Connect again in your Medly dashboard.")
                 return
-            else:
-                welcome = HELP_TEXT
-                if supabase and supabase_initialized:
-                    try:
-                        linked = supabase.table("users").select("email").eq("telegram_chat_id", str(chat_id)).limit(1).execute()
-                        if not linked.data:
-                            welcome += "\n🔗 Quick Connect: Send `/link your@email.com` to connect your saved bills & consultations!"
-                    except Exception:
-                        pass
-                await send_telegram_reply(chat_id, welcome)
-                return
+            await send_telegram_reply(chat_id, HELP_TEXT)
+            return
         elif cmd == "/link":
-            if len(parts) < 2 or "@" not in parts[1]:
-                await send_telegram_reply(chat_id, "Send your Medly account email like this:\n`/link your@email.com`")
-                return
-            email_input = parts[1].strip().lower()
-            if not supabase or not supabase_initialized:
-                await send_telegram_reply(chat_id, "Database is temporarily unavailable. Please try again shortly.")
-                return
-            try:
-                user_match = supabase.table("users").select("id, email").ilike("email", email_input).limit(1).execute()
-                if not user_match.data:
-                    await send_telegram_reply(
-                        chat_id,
-                        f"I couldn't find a Medly account for {email_input}. Please sign up on the Medly web app first, then run `/link {email_input}`."
-                    )
-                    return
-                uid = user_match.data[0]["id"]
-                supabase.table("users").update({"telegram_chat_id": None}).eq("telegram_chat_id", str(chat_id)).execute()
-                supabase.table("users").update({
-                    "telegram_chat_id": str(chat_id),
-                    "telegram_notifications_enabled": True,
-                }).eq("id", uid).execute()
-                await send_telegram_reply(
-                    chat_id,
-                    f"🎉 Linked to {user_match.data[0]['email']}! You can now ask me about your saved pharmacy bills and consultations anytime."
-                )
-            except Exception as e:
-                logger.error(f"Failed to link via email {email_input}: {e}")
-                await send_telegram_reply(chat_id, "Could not link that account right now. Please try again.")
+            await send_telegram_reply(chat_id, "Sign in to Medly and tap Connect in your dashboard.")
             return
         elif cmd == "/help":
             await send_telegram_reply(chat_id, HELP_TEXT)
@@ -1508,11 +1016,57 @@ async def process_telegram_update(update: dict):
             return
         elif cmd == "/timezone":
             tz_res = handle_timezone_command(text)
+            if tz_res["success"]:
+                saved = await run_in_threadpool(supabase.table("users").update({"timezone": tz_res["timezone"]})
+                                                .eq("telegram_chat_id", str(chat_id)).execute)
+                if not saved.data:
+                    tz_res["message"] = "Connect Telegram from Medly first."
+                else:
+                    tz_res["message"] += " Existing schedules keep their original time zone."
             await send_telegram_reply(chat_id, tz_res["message"])
             return
         elif cmd == "/clear":
             clear_history(chat_id)
             await send_telegram_reply(chat_id, "Conversation memory cleared.")
+            return
+        elif cmd == "/pause":
+            def _pause_user_reminders():
+                u_res = supabase.table("users").select("id").eq("telegram_chat_id", str(chat_id)).limit(1).execute()
+                if not u_res.data:
+                    return None
+                uid = u_res.data[0]["id"]
+                rows = (supabase.table("reminders")
+                        .update({"status": "paused", "confirm_by": None})
+                        .eq("user_id", uid).eq("status", "active").execute().data)
+                return len(rows or [])
+            paused_count = await run_in_threadpool(_pause_user_reminders)
+            if paused_count is None:
+                await send_telegram_reply(chat_id, "Connect Telegram from your Medly dashboard first.")
+            elif paused_count == 0:
+                await send_telegram_reply(chat_id, "You have no active reminders. I won't send any reminders unless you schedule one.")
+            else:
+                await send_telegram_reply(chat_id, f"⏸️ Paused {paused_count} active reminder(s). Use /resume to turn them back on.")
+            return
+        elif cmd == "/resume":
+            def _resume_user_reminders():
+                u_res = supabase.table("users").select("id").eq("telegram_chat_id", str(chat_id)).limit(1).execute()
+                if not u_res.data:
+                    return None
+                uid = u_res.data[0]["id"]
+                col, _ = reminder_columns(supabase)
+                now_iso = companion.utcnow().isoformat()
+                rows = (supabase.table("reminders")
+                        .update({"status": "active"})
+                        .eq("user_id", uid).eq("status", "paused")
+                        .is_("confirm_by", "null").gt(col, now_iso).execute().data)
+                return len(rows or [])
+            resumed_count = await run_in_threadpool(_resume_user_reminders)
+            if resumed_count is None:
+                await send_telegram_reply(chat_id, "Connect Telegram from your Medly dashboard first.")
+            elif resumed_count == 0:
+                await send_telegram_reply(chat_id, "No paused future reminders to resume. Use /reminders to review your schedule.")
+            else:
+                await send_telegram_reply(chat_id, f"▶️ Resumed {resumed_count} upcoming reminder(s).")
             return
         elif cmd == "/delete_my_data":
             confirm_markup = {
@@ -1528,24 +1082,20 @@ async def process_telegram_update(update: dict):
             )
             return
 
-    # 4. AUTONOMOUS AGENT TURN (Contextual memory, natural conversation & autonomous tools)
-    reply_markup = None
     try:
-        reply_text = await run_agent_turn(chat_id, text, dispatch_scheduled_reminder, supabase_client=supabase)
-    except Exception as e:
-        logger.error(f"Error in telegram agent turn: {e}")
-        # Graceful fallback to router if agent encounters unexpected API issue
-        router_intent = route_user_message(text)
-        if router_intent.intent == "reminder" and router_intent.reminder:
-            target_utc, conf_msg, _ = resolve_reminder_timing(router_intent.reminder, "Asia/Kolkata")
-            reply_text = conf_msg
-            if target_utc:
-                delay = max(1.0, (target_utc - datetime.now(timezone.utc)).total_seconds())
-                asyncio.create_task(dispatch_scheduled_reminder(chat_id, router_intent.reminder.title or "Scheduled Task", delay))
+        if text.lower() in ("/reminders", "my reminders", "aaj kya pending hai?", "show my reminders"):
+            reply = await run_in_threadpool(companion.agenda, supabase, chat_id)
         else:
-            reply_text = "I'm here to support you with your health routines, reminders, and symptom tracking. How can I assist you right now?"
+            reply = await run_agent_turn(chat_id, text, supabase_client=supabase,
+                                         update_id=update.get("update_id"))
+    except Exception:
+        logger.warning("Telegram request failed")
+        reply = "I couldn't finish that request. Check /reminders before retrying."
+    if isinstance(reply, tuple):
+        await send_telegram_reply(chat_id, *reply)
+    else:
+        await send_telegram_reply(chat_id, reply)
 
-    await send_telegram_reply(chat_id, reply_text, reply_markup)
 
 @app.post("/telegram/webhook")
 async def telegram_webhook(
@@ -1555,13 +1105,15 @@ async def telegram_webhook(
 ):
     """
     Spec v2 Telegram Webhook Ingress Gateway.
-    Verifies secret token if configured in environment, acknowledges Telegram immediately with 200 OK,
+    Requires a secret for actionable updates, acknowledges Telegram immediately with 200 OK,
     and processes message asynchronously in background to prevent webhook connection timeouts.
     """
-    if TELEGRAM_WEBHOOK_SECRET:
-        if x_telegram_bot_api_secret_token != TELEGRAM_WEBHOOK_SECRET:
-            logger.warning("Rejected telegram webhook: invalid secret token")
-            raise HTTPException(status_code=403, detail="Invalid webhook secret")
+    if not TELEGRAM_WEBHOOK_SECRET:
+        if not any(key in update for key in ("message", "edited_message", "callback_query")):
+            return {"status": "ok"}
+        raise HTTPException(status_code=503, detail="Telegram webhook is not configured")
+    if not secrets.compare_digest((x_telegram_bot_api_secret_token or "").encode(), TELEGRAM_WEBHOOK_SECRET.encode()):
+        raise HTTPException(status_code=403, detail="Invalid webhook secret")
 
     background_tasks.add_task(process_telegram_update, update)
     return {"status": "ok"}
@@ -1589,7 +1141,7 @@ async def api_resolve_reminder(intent_dict: dict, timezone: str = Query("Asia/Ko
     }
 
 @app.post("/api/meds/check")
-async def api_meds_check(payload: dict):
+def api_meds_check(payload: dict):
     """F2: Grounded medication interaction check with OpenFDA"""
     drugs = payload.get("drugs", [])
     confirmed = bool(payload.get("user_confirmed", False))
@@ -1634,7 +1186,7 @@ def _require_user(authorization: Optional[str]) -> tuple[str, Optional[str]]:
     """Verify Supabase JWT from Authorization header and return (user_id, email)."""
     if not supabase or not supabase_initialized:
         raise HTTPException(status_code=503, detail="Database is not configured")
-    if not authorization or not authorization.startswith("Bearer "):
+    if not authorization or not authorization.startswith("Bearer ") or not authorization[7:].strip():
         raise HTTPException(status_code=401, detail="Missing authentication token")
 
     token = authorization.replace("Bearer ", "", 1).strip()
@@ -1647,13 +1199,151 @@ def _require_user(authorization: Optional[str]) -> tuple[str, Optional[str]]:
     except HTTPException:
         raise
     except Exception as err:
-        logger.warning(f"Auth token verification failed: {err}")
+        logger.warning("Session verification failed")
         raise HTTPException(status_code=401, detail="Invalid or expired session")
 
 
 def _require_user_id(authorization: Optional[str]) -> str:
     user_id, _ = _require_user(authorization)
     return user_id
+
+
+def _telegram_settings(uid):
+    rows = supabase.table("users").select("telegram_chat_id,auto_checkin").eq("id", uid).limit(1).execute().data
+    return rows[0] if rows and rows[0].get("telegram_chat_id") else None
+
+
+@app.get("/api/reminders")
+def reminder_summary(visit: Optional[str] = None, authorization: Optional[str] = Header(None)):
+    uid = _require_user_id(authorization)
+    settings = _telegram_settings(uid)
+    if not settings:
+        return {"connected": False, "upcoming": [], "recent": []}
+    if visit and not is_valid_uuid(visit):
+        raise HTTPException(400, "Invalid consultation.")
+    query = (supabase.table("reminder_cards")
+              .select("response,due_at,responded_at,reminders!inner(title,user_id,consultation_id)")
+              .eq("reminders.user_id", uid).not_.is_("sent_at","null")
+              )
+    if visit:
+        query = query.eq("reminders.consultation_id", visit)
+    recent = query.order("due_at", desc=True).limit(8).execute().data
+    return {"connected": True, "automatic": settings.get("auto_checkin", False),
+            "upcoming": companion.upcoming(supabase, uid, visit=visit), "recent": recent}
+
+
+@app.put("/api/reminders/checkins")
+def set_checkins(payload: dict, authorization: Optional[str] = Header(None)):
+    uid = _require_user_id(authorization)
+    enabled = payload.get("enabled")
+    if type(enabled) is not bool:
+        raise HTTPException(400, "Choose whether to enable check-ins.")
+    saved = (supabase.table("users").update({"auto_checkin":enabled}).eq("id",uid)
+             .not_.is_("telegram_chat_id","null").execute().data)
+    if not saved:
+        raise HTTPException(409, "Connect Telegram first.")
+    return {"automatic": enabled}
+
+
+@app.post("/api/reminders")
+def visit_reminder(payload: dict, authorization: Optional[str] = Header(None)):
+    uid = _require_user_id(authorization)
+    visit, purpose = payload.get("consultation_id"), payload.get("purpose")
+    if not is_valid_uuid(visit) or not isinstance(purpose, str) or purpose not in companion.TITLES:
+        raise HTTPException(400, "Choose a visit and reminder type.")
+    try:
+        when = companion.parse_time(str(payload.get("when")))
+        if when <= companion.utcnow():
+            raise ValueError()
+    except ValueError:
+        raise HTTPException(400, "Choose a future time.")
+    days = payload.get("days", 1)
+    if type(days) is not int or not 1 <= days <= (365 if purpose == "medicine" else 1):
+        raise HTTPException(400, "Invalid duration.")
+    try:
+        zone = ZoneInfo(str(payload.get("zone", "UTC")))
+    except (ZoneInfoNotFoundError, ValueError):
+        raise HTTPException(400, "Invalid time zone.")
+    rule = companion.daily_rule(when, zone, days) if days > 1 else None
+    owned = (supabase.table("consultations").select("id").eq("user_id", uid)
+             .eq("id", visit).limit(1).execute().data)
+    if not owned:
+        raise HTTPException(404, "Consultation unavailable.")
+    if not _telegram_settings(uid):
+        raise HTTPException(409, "Connect Telegram first.")
+    try:
+        saved = companion.create(supabase, uid, companion.TITLES[purpose], when, purpose=purpose,
+                                 visit=visit, zone=str(zone), rule=rule)
+    except Exception as exc:
+        if getattr(exc, "code", None) == "23505":
+            raise HTTPException(409, "This reminder is already scheduled.")
+        raise HTTPException(503, "Could not save reminder.")
+    return {"id": saved["id"]}
+
+
+@app.delete("/api/reminders/{rid}")
+def cancel_reminder(rid: str, authorization: Optional[str] = Header(None)):
+    uid = _require_user_id(authorization)
+    if not is_valid_uuid(rid):
+        raise HTTPException(400, "Invalid reminder.")
+    _, completed = reminder_columns(supabase)
+    rows = (supabase.table("reminders").update({"status":completed}).eq("id",rid)
+            .eq("user_id",uid).eq("status","active").execute().data)
+    if not rows:
+        raise HTTPException(404, "Reminder no longer active.")
+    return {"cancelled": True}
+
+
+@app.post("/api/telegram/link")
+def create_telegram_link(authorization: Optional[str] = Header(None)):
+    user_id, email = _require_user(authorization)
+    if not TELEGRAM_WEBHOOK_SECRET or not TELEGRAM_BOT_TOKEN:
+        raise HTTPException(status_code=503, detail="Telegram is not configured")
+    token = secrets.token_urlsafe(32)
+    now = datetime.now(timezone.utc)
+    supabase.table("users").upsert(
+        {"id": user_id, "email": email or f"{user_id}@medly.local"}, ignore_duplicates=True
+    ).execute()
+    supabase.table("link_tokens").delete().eq("user_id", user_id).execute()
+    supabase.table("link_tokens").insert({
+        "user_id": user_id, "token": token, "expires_at": (now + timedelta(minutes=5)).isoformat(),
+    }).execute()
+    return {"token": token}
+
+
+def _consume_link(token: str, chat_id: int) -> bool:
+    if not supabase_initialized or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        return False
+    try:
+        # DELETE ... RETURNING allows only one caller to consume a live token.
+        result = (supabase.table("link_tokens").delete().eq("token", token)
+                  .gt("expires_at", datetime.now(timezone.utc).isoformat()).execute())
+        if not result.data:
+            return False
+        linked = (supabase.table("users").update({"telegram_chat_id": str(chat_id)})
+                  .eq("id", result.data[0]["user_id"]).execute())
+        return bool(linked.data)
+    except Exception:
+        logger.warning("Telegram account link failed")
+        return False
+
+
+def _owned_bill_path(user_id: str, path: str) -> bool:
+    return isinstance(path, str) and bool(re.fullmatch(re.escape(user_id) + r"/[a-zA-Z0-9_-]+\.(?:jpg|jpeg|png|webp)", path))
+
+
+def _add_bill_previews(user_id: str, records: list) -> None:
+    paths = {rec["image_path"] for rec in records if _owned_bill_path(user_id, rec.get("image_path"))}
+    urls = {}
+    if paths:
+        try:
+            signed = supabase.storage.from_("pharmacy-bills").create_signed_urls(sorted(paths), 3600)
+            urls = {item["path"]: item.get("signedURL") or item.get("signedUrl")
+                    for item in signed if not item.get("error") and item.get("path") in paths}
+        except Exception:
+            logger.warning("Bill previews temporarily unavailable")
+    for rec in records:
+        rec["preview_url"] = urls.get(rec.get("image_path")) or rec.get("image_data_url")
 
 
 def _sign_bill_image(image_path: Optional[str], fallback_url: Optional[str] = None) -> Optional[str]:
@@ -1668,38 +1358,41 @@ def _sign_bill_image(image_path: Optional[str], fallback_url: Optional[str] = No
 
 
 @app.post("/api/pharmacy/scan")
-async def scan_pharmacy_bill(
+def scan_pharmacy_bill(
     image: UploadFile = File(...),
     authorization: Optional[str] = Header(None),
 ):
     """Run OCR + structured JSON extraction on an uploaded pharmacy bill image."""
     user_id = _require_user_id(authorization)
 
-    if image.content_type and image.content_type not in ALLOWED_IMAGE_TYPES:
+    if image.content_type not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(status_code=400, detail="Only JPEG, PNG, or WebP images are supported")
 
-    raw_bytes = await image.read()
+    raw_bytes = image.file.read(MAX_IMAGE_SIZE_BYTES + 1)
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Empty image uploaded")
     if len(raw_bytes) > MAX_IMAGE_SIZE_BYTES:
-        raise HTTPException(status_code=400, detail="Image exceeds 10 MB limit")
+        raise HTTPException(status_code=413, detail="Image exceeds 10 MB limit")
 
     # Resize large phone photos for fast, reliable OCR while keeping original bytes for storage
-    ocr_encoded = base64.b64encode(raw_bytes).decode("utf-8")
     try:
         import io
         from PIL import Image, ImageOps
         with Image.open(io.BytesIO(raw_bytes)) as img:
+            if Image.MIME.get(img.format) != image.content_type or img.width * img.height > 32_000_000:
+                raise ValueError("Invalid image")
+            img.draft("RGB", (1600, 1600))
             img = ImageOps.exif_transpose(img).convert("RGB")
             img.thumbnail((1600, 1600))
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=88)
             ocr_encoded = base64.b64encode(buf.getvalue()).decode("utf-8")
-    except Exception as img_err:
-        logger.debug(f"Using original image bytes for OCR: {img_err}")
+    except (OSError, ValueError, Image.DecompressionBombError):
+        raise HTTPException(status_code=400, detail="Upload a readable JPEG, PNG or WebP bill photo.")
 
-    encoded = base64.b64encode(raw_bytes).decode("utf-8")
     parsed = extract_bill_data(ocr_encoded)
+    if not any(parsed.values()):
+        raise HTTPException(status_code=502, detail="Could not read this bill. Retry with a clearer photo.")
 
     ext = "jpg"
     if image.content_type == "image/png":
@@ -1721,7 +1414,8 @@ async def scan_pharmacy_bill(
         stored_path = image_path
         preview_url = _sign_bill_image(stored_path)
     except Exception as storage_err:
-        logger.warning(f"Storage upload fallback to data URL for {user_id}: {storage_err}")
+        logger.warning("Storage unavailable, using inline bill image")
+        encoded = base64.b64encode(raw_bytes).decode("ascii")
         mime = image.content_type or "image/jpeg"
         image_data_url = f"data:{mime};base64,{encoded}"
         preview_url = image_data_url
@@ -1741,7 +1435,7 @@ async def scan_pharmacy_bill(
 
 
 @app.get("/api/pharmacy/records")
-async def list_pharmacy_records(authorization: Optional[str] = Header(None)):
+def list_pharmacy_records(authorization: Optional[str] = Header(None)):
     """Fetch only the authenticated user's pharmacy & consultation records."""
     user_id = _require_user_id(authorization)
     res = (
@@ -1753,16 +1447,17 @@ async def list_pharmacy_records(authorization: Optional[str] = Header(None)):
         .execute()
     )
     records = res.data or []
-    for rec in records:
-        rec["preview_url"] = _sign_bill_image(rec.get("image_path"), rec.get("image_data_url"))
+    _add_bill_previews(user_id, records)
     return {"records": records}
 
 
 @app.post("/api/pharmacy/records")
-async def save_pharmacy_record(payload: dict, authorization: Optional[str] = Header(None)):
+def save_pharmacy_record(payload: dict, authorization: Optional[str] = Header(None)):
     """Save user-confirmed medicines, original image reference, and consultation context."""
     user_id, user_email = _require_user(authorization)
 
+    if payload.get("image_path") and not _owned_bill_path(user_id, payload["image_path"]):
+        raise HTTPException(status_code=400, detail="Invalid bill image reference")
     symptom = (payload.get("symptom_or_diagnosis") or "").strip()
     if not symptom:
         raise HTTPException(status_code=400, detail="Symptom or diagnosis is required")
@@ -1782,7 +1477,7 @@ async def save_pharmacy_record(payload: dict, authorization: Optional[str] = Hea
         })
 
     # Ensure user row exists without violating NOT NULL email constraint
-    existing_user = supabase.table("users").select("id").eq("id", user_id).limit(1).execute()
+    existing_user = supabase.table("users").select("id,telegram_chat_id").eq("id", user_id).limit(1).execute()
     if not existing_user.data:
         supabase.table("users").insert({
             "id": user_id,
@@ -1806,39 +1501,11 @@ async def save_pharmacy_record(payload: dict, authorization: Optional[str] = Hea
     saved = (inserted.data or [record_row])[0]
     saved["preview_url"] = _sign_bill_image(saved.get("image_path"), saved.get("image_data_url"))
 
-    # If user has Telegram linked and active recurring reminders from an older visit, ask whether to stop them
-    try:
-        u_res = supabase.table("users").select("telegram_chat_id").eq("id", user_id).limit(1).execute()
-        chat_id = u_res.data[0].get("telegram_chat_id") if u_res.data else None
-        if chat_id:
-            active_rems = (
-                supabase.table("reminders")
-                .select("id")
-                .eq("user_id", user_id)
-                .eq("status", "active")
-                .execute()
-            )
-            count = len(active_rems.data or [])
-            if count > 0:
-                prompt_markup = {
-                    "inline_keyboard": [[
-                        {"text": "Stop Old Reminders 🛑", "callback_data": "rem_stop_all_old"},
-                        {"text": "Keep Both Active ✅", "callback_data": "rem_keep_both"},
-                    ]]
-                }
-                await send_telegram_reply(
-                    int(chat_id),
-                    f"📋 New prescription saved for {symptom}.\n\nYou still have {count} active medication reminder(s) from an earlier prescription. Should I stop those old alerts?",
-                    prompt_markup,
-                )
-    except Exception as notify_err:
-        logger.debug(f"Telegram new-bill check-in skipped: {notify_err}")
-
     return {"record": saved}
 
 
 @app.delete("/api/pharmacy/records/{record_id}")
-async def delete_pharmacy_record(record_id: str, authorization: Optional[str] = Header(None)):
+def delete_pharmacy_record(record_id: str, authorization: Optional[str] = Header(None)):
     """Delete a single pharmacy record owned by the authenticated user."""
     user_id = _require_user_id(authorization)
     if not is_valid_uuid(record_id):
@@ -1856,7 +1523,7 @@ async def delete_pharmacy_record(record_id: str, authorization: Optional[str] = 
         raise HTTPException(status_code=404, detail="Record not found")
 
     img_path = existing.data[0].get("image_path")
-    if img_path:
+    if _owned_bill_path(user_id, img_path):
         try:
             supabase.storage.from_("pharmacy-bills").remove([img_path])
         except Exception as err:
@@ -1867,7 +1534,7 @@ async def delete_pharmacy_record(record_id: str, authorization: Optional[str] = 
 
 
 @app.post("/api/pharmacy/search")
-async def search_pharmacy_history(payload: dict, authorization: Optional[str] = Header(None)):
+def search_pharmacy_history(payload: dict, authorization: Optional[str] = Header(None)):
     """Semantic search across the authenticated user's own pharmacy & consultation records."""
     user_id = _require_user_id(authorization)
     query = (payload.get("query") or "").strip()
@@ -1882,13 +1549,122 @@ async def search_pharmacy_history(payload: dict, authorization: Optional[str] = 
     )
     records = res.data or []
     result = semantic_search_records(records, query)
-    for rec in result.get("matches") or []:
-        rec["preview_url"] = _sign_bill_image(rec.get("image_path"), rec.get("image_data_url"))
+    _add_bill_previews(user_id, result.get("matches") or [])
     return result
 
 
+@app.get("/api/profile")
+def get_user_profile(authorization: Optional[str] = Header(None)):
+    """Load the authenticated user's profile and preferences (service-role scoped)."""
+    user_id = _require_user_id(authorization)
+    if not supabase_initialized:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+
+    res = (
+        supabase.table("users")
+        .select("id, email, first_name, last_name, timezone, telegram_chat_id, auto_checkin")
+        .eq("id", user_id)
+        .limit(1)
+        .execute()
+    )
+    row = res.data[0] if res.data else None
+
+    if not row:
+        inserted = (
+            supabase.table("users")
+            .insert({"id": user_id, "timezone": "Asia/Kolkata"})
+            .execute()
+        )
+        row = inserted.data[0] if inserted.data else {"id": user_id, "timezone": "Asia/Kolkata"}
+
+    first_name = (row.get("first_name") or "").strip()
+    last_name = (row.get("last_name") or "").strip()
+    if not first_name and not last_name:
+        try:
+            prof = (
+                supabase.table("profiles")
+                .select("full_name, email")
+                .eq("id", user_id)
+                .limit(1)
+                .execute()
+            )
+            if prof.data:
+                full = (prof.data[0].get("full_name") or "").strip()
+                if full:
+                    parts = full.split(None, 1)
+                    first_name = parts[0]
+                    last_name = parts[1] if len(parts) > 1 else ""
+                if not row.get("email") and prof.data[0].get("email"):
+                    row["email"] = prof.data[0]["email"]
+        except Exception:
+            pass
+
+    return {
+        "id": user_id,
+        "email": row.get("email") or "",
+        "first_name": first_name,
+        "last_name": last_name,
+        "timezone": row.get("timezone") or "Asia/Kolkata",
+        "telegram_connected": bool(row.get("telegram_chat_id")),
+        "auto_checkin": bool(row.get("auto_checkin", False)),
+    }
+
+
+@app.put("/api/profile")
+def update_user_profile(payload: dict, authorization: Optional[str] = Header(None)):
+    """Update the authenticated user's profile and timezone preferences."""
+    user_id = _require_user_id(authorization)
+    if not supabase_initialized:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+
+    first_name = str(payload.get("first_name") or "").strip()[:80]
+    last_name = str(payload.get("last_name") or "").strip()[:80]
+    email = str(payload.get("email") or "").strip()[:254]
+    tz = str(payload.get("timezone") or "Asia/Kolkata").strip()
+
+    try:
+        ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid timezone selected.")
+
+    if email and ("@" not in email or "." not in email.split("@", 1)[1]):
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+
+    update_fields = {
+        "id": user_id,
+        "first_name": first_name,
+        "last_name": last_name,
+        "timezone": tz,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if email:
+        update_fields["email"] = email
+
+    saved = supabase.table("users").upsert(update_fields).execute()
+    row = saved.data[0] if saved.data else update_fields
+
+    full_name = " ".join(p for p in (first_name, last_name) if p).strip()
+    try:
+        prof_fields = {"id": user_id, "full_name": full_name, "updated_at": datetime.now(timezone.utc).isoformat()}
+        if email:
+            prof_fields["email"] = email
+        supabase.table("profiles").upsert(prof_fields).execute()
+    except Exception:
+        pass
+
+    return {
+        "id": user_id,
+        "email": row.get("email") or email,
+        "first_name": first_name,
+        "last_name": last_name,
+        "timezone": tz,
+        "telegram_connected": bool(row.get("telegram_chat_id")),
+        "auto_checkin": bool(row.get("auto_checkin", False)),
+    }
+
+
 @app.delete("/api/user/data")
-async def erase_user_data(authorization: Optional[str] = Header(None)):
+def erase_user_data(authorization: Optional[str] = Header(None)):
     """Permanently delete all records and uploaded bill images for the authenticated user."""
     user_id = _require_user_id(authorization)
     result = delete_all_user_data(supabase, user_id)

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 480" preserveAspectRatio="none">
+ <defs>
+ <linearGradient id="a" x2="0.15" y2="1"><stop stop-color="#f6fffb"/><stop offset="1" stop-color="#69d8cf"/></linearGradient>
+ <linearGradient id="b" x1=".2" y1="0" x2=".8" y2="1"><stop stop-color="#92f3e7"/><stop offset=".55" stop-color="#11b5ac"/><stop offset="1" stop-color="#05607a"/></linearGradient>
+ <pattern id="dots" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".8" fill="#fff" opacity=".4"/></pattern>
+ </defs>
+ <rect width="760" height="480" fill="#cdf5ef"/>
+ <circle cx="526" cy="203" r="128" fill="url(#a)"/>
+ <g stroke="#fff" stroke-opacity=".7">
+ <path fill="url(#a)" d="M0 250C370 660 501 -60 760 52V480H0Z"/>
+ <path fill="url(#b)" d="M0 400Q240 31 496 281T760 231V480H0Z"/>
+ <path fill="url(#a)" d="M0 162C520 624 560 110 760 158V480H0Z"/>
+ <path fill="url(#b)" d="M0 355C230 164 310 616 760 225V480H0Z"/>
+ <path fill="url(#dots)" d="M0 378C230 183 338 626 760 245V480H0Z"/>
+ <path fill="url(#a)" d="M80 480Q490 260 770 425V480Z"/>
+ </g>
+</svg>

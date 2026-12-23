@@ -1,51 +1,57 @@
+import ReminderPanel from './ReminderPanel';
 import React, { useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import { consultationService, type Consultation } from '../services/database';
-import { AsklepiosCross, ActionPlusButton } from './BrandElements';
-import { 
-  ArrowLeft, 
-  Mic, 
-  Upload, 
-  FileText, 
-  CheckCircle2, 
-  Clock, 
-  AlertCircle, 
-  Loader, 
-  Calendar,
-  ChevronDown,
-  ChevronUp,
-  Volume2,
-  X
-} from 'lucide-react';
+import { consultationService, supabase, type Consultation } from '../services/database';
+import { Mic, Upload, FileText, AlertCircle, Loader, X } from 'lucide-react';
 
 const ConsultationHistory: React.FC = () => {
   const { user } = useAuth();
+  const { state } = useLocation();
   const [consultations, setConsultations] = useState<Consultation[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedConsultation, setSelectedConsultation] = useState<Consultation | null>(null);
 
+  const reportDialog = React.useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    const fetchAllConsultations = async () => {
-      if (!user?.id) return;
-      
-      try {
-        const { data, error } = await consultationService.getConsultations(user.id);
-        if (error) {
-          setError('Failed to load consultations');
-        } else {
-          setConsultations(data || []);
-        }
-      } catch (err) {
-        setError('Failed to load consultations');
-      } finally {
-        setLoading(false);
-      }
-    };
+    if (selectedConsultation) reportDialog.current?.showModal();
+  }, [selectedConsultation]);
 
-    fetchAllConsultations();
-  }, [user?.id]);
+  const [page, setPage] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    let current = true;
+    const pageSize = 12;
+    setLoading(true);
+    setError(null);
+    consultationService.getConsultations(user.id, pageSize + 1, page * pageSize).then(({ data, error }) => {
+      if (!current) return;
+      if (error) throw error;
+      const rows = data || [];
+      setHasMore(rows.length > pageSize);
+      setConsultations(prev => [...(page === 0 ? [] : prev), ...rows.slice(0, pageSize)]);
+    }).catch(() => {
+      if (current) setError('Failed to load consultations');
+    }).finally(() => { if (current) setLoading(false); });
+    return () => { current = false; };
+  }, [user?.id, page]);
+
+  useEffect(() => {
+    if (!user?.id || !state?.reportId) return;
+    let current = true;
+    async function openReport(userId: string) {
+      const { data, error } = await supabase.from('consultations').select('*')
+        .eq('user_id', userId).eq('id', state.reportId).single();
+      if (!current) return;
+      if (error || !data) setError('This report is unavailable.');
+      else setSelectedConsultation(data);
+    }
+    openReport(user.id).catch(() => { if (current) setError('This report is unavailable.'); });
+    return () => { current = false; };
+  }, [user?.id, state]);
 
   const getTypeIcon = (type: string) => {
     switch (type) {
@@ -61,89 +67,20 @@ const ConsultationHistory: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-[#edf2f7] py-4 sm:py-6 px-2 sm:px-6 lg:px-8 antialiased text-slate-900 flex flex-col items-center">
-      <div className="w-full max-w-[1240px] flex flex-col gap-6">
-        
-        {/* Navigation Bar */}
-        <header className="w-full bg-white rounded-2xl sm:rounded-3xl border border-slate-200/80 shadow-sm px-6 sm:px-8 py-4 flex items-center justify-between">
-          <Link to="/" className="flex items-center gap-3 group focus:outline-none">
-            <div className="w-9 h-9 flex items-center justify-center text-slate-900 group-hover:rotate-90 transition-transform">
-              <AsklepiosCross size={24} />
-            </div>
-            <span className="font-bold text-xl tracking-tight text-slate-900">
-              Medly
-            </span>
-          </Link>
+    <div className="subpage consultationhistory">
 
-          <nav className="hidden md:flex items-center gap-7">
-            <Link 
-              to="/dashboard" 
-              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
-            >
-              Dashboard
-            </Link>
-            <Link 
-              to="/consultation" 
-              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
-            >
-              Consultation
-            </Link>
-            <Link 
-              to="/bills" 
-              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
-            >
-              Pharmacy Bills
-            </Link>
-            <Link 
-              to="/health-insights" 
-              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
-            >
-              Insights
-            </Link>
-            <Link 
-              to="/consultation-history" 
-              className="text-sm font-semibold text-blue-600 relative py-1"
-            >
-              History
-              <span className="absolute -bottom-1 left-0 right-0 h-0.5 bg-blue-600 rounded-full" />
-            </Link>
-            <Link 
-              to="/profile" 
-              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
-            >
-              Profile
-            </Link>
-          </nav>
-
-          <div className="flex items-center gap-3">
-            <Link
-              to="/consultation"
-              className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold shadow-sm transition-all"
-            >
-              New Consultation
-            </Link>
-          </div>
-        </header>
-
-        {/* Page Title Header */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="page-intro">
           <div>
-            <h1 className="text-2xl sm:text-3xl font-bold text-slate-950 tracking-tight">
-              Consultation History
-            </h1>
-            <p className="text-xs sm:text-sm text-slate-600 mt-0.5">
-              Chronological log of clinical diagnostics, symptoms, and AI differential assessments
-            </p>
+            <h2 className="section-heading">Consultation history</h2>
+            <p>Review your symptoms and AI summaries.</p>
           </div>
-          <div className="px-3.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-semibold text-slate-700 shadow-sm w-max">
-            {consultations.length} Consultations Recorded
-          </div>
+          <Link className="primary-btn" to="/consultation">New consultation</Link>
         </div>
 
-        {loading && (
+        {loading && page === 0 && (
           <div className="bg-white rounded-3xl p-12 text-center border border-slate-200 shadow-sm">
             <Loader className="w-10 h-10 animate-spin mx-auto mb-3 text-blue-600" />
-            <p className="text-xs sm:text-sm font-semibold text-slate-700">Loading Clinical History...</p>
+            <p className="text-xs sm:text-sm font-semibold text-slate-700">Loading consultations…</p>
           </div>
         )}
 
@@ -154,11 +91,11 @@ const ConsultationHistory: React.FC = () => {
           </div>
         )}
 
-        {!loading && !error && (
+        {(consultations.length > 0 || (!loading && !error)) && (
           <main className="bg-white rounded-3xl border border-slate-200/80 shadow-md divide-y divide-slate-100 overflow-hidden">
             {consultations.map((consultation) => (
-              <div 
-                key={consultation.id} 
+              <div
+                key={consultation.id}
                 className="p-6 hover:bg-slate-50/70 transition-colors flex flex-col md:flex-row md:items-center justify-between gap-4"
               >
                 <div className="flex items-start gap-4 flex-1">
@@ -178,8 +115,8 @@ const ConsultationHistory: React.FC = () => {
                       <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-mono capitalize">
                         {consultation.consultation_type}
                       </span>
-                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-medium">
-                        Completed
+                      <span className={`status ${consultation.status}`}>
+                        {consultation.status}
                       </span>
                     </div>
 
@@ -193,7 +130,7 @@ const ConsultationHistory: React.FC = () => {
                   onClick={() => setSelectedConsultation(consultation)}
                   className="px-4 py-2 bg-slate-100 hover:bg-blue-50 text-slate-700 hover:text-blue-700 rounded-xl text-xs font-semibold transition-colors self-end md:self-center flex-shrink-0"
                 >
-                  View Full Report
+                  View report
                 </button>
               </div>
             ))}
@@ -219,20 +156,26 @@ const ConsultationHistory: React.FC = () => {
           </main>
         )}
 
+        {hasMore && !error && (
+          <button className="primary-btn justify-self-center" disabled={loading} onClick={() => setPage(page + 1)}>
+            {loading ? 'Loading…' : 'Load more'}
+          </button>
+        )}
+
         {/* Modal: Full Report Details */}
         {selectedConsultation && (
-          <div className="fixed inset-0 bg-slate-950/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-            <div className="bg-white rounded-3xl p-6 sm:p-8 max-w-2xl w-full shadow-2xl border border-slate-200 max-h-[90vh] overflow-y-auto">
+          <dialog ref={reportDialog} aria-labelledby="report-title" onClose={() => setSelectedConsultation(null)}
+            className="m-auto bg-white rounded-3xl p-6 sm:p-8 max-w-2xl w-11/12 shadow-2xl border border-slate-200 max-h-[90vh] overflow-y-auto">
               <div className="flex items-center justify-between pb-4 border-b border-slate-100 mb-6">
                 <div>
-                  <h3 className="text-lg font-bold text-slate-950">Diagnostic Session Detail</h3>
+                  <h3 id="report-title" className="text-lg font-bold text-slate-950">Consultation details</h3>
                   <p className="text-xs text-slate-500">
                     {new Date(selectedConsultation.created_at).toLocaleString()}
                   </p>
                 </div>
                 <button
-                  onClick={() => setSelectedConsultation(null)}
-                  className="p-1.5 text-slate-400 hover:text-slate-600 rounded-xl"
+                  onClick={() => reportDialog.current?.close()}
+                  aria-label="Close report" className="p-1.5 text-slate-400 hover:text-slate-600 rounded-xl"
                 >
                   <X size={18} />
                 </button>
@@ -248,25 +191,24 @@ const ConsultationHistory: React.FC = () => {
               )}
 
               <div className="mb-6 p-5 bg-blue-50/60 border border-blue-200/80 rounded-2xl">
-                <h4 className="text-[11px] font-bold uppercase text-blue-700 mb-2">Clinical Differential Assessment</h4>
+                <h4 className="text-[11px] font-bold uppercase text-blue-700 mb-2">AI summary</h4>
                 <div className="text-xs sm:text-sm text-slate-900 whitespace-pre-line leading-relaxed">
                   {selectedConsultation.analysis?.replace(/\*\*/g, '').replace(/\*/g, '')}
                 </div>
               </div>
 
+              <ReminderPanel key={selectedConsultation.id} visit={selectedConsultation.id} />
               <div className="flex justify-end">
                 <button
-                  onClick={() => setSelectedConsultation(null)}
+                  onClick={() => reportDialog.current?.close()}
                   className="px-5 py-2.5 bg-slate-900 text-white rounded-xl text-xs font-semibold hover:bg-slate-800 transition-colors"
                 >
                   Close
                 </button>
               </div>
-            </div>
-          </div>
+          </dialog>
         )}
 
-      </div>
     </div>
   );
 };

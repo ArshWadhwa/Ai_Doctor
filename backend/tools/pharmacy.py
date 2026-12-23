@@ -309,23 +309,34 @@ def delete_all_user_data(supabase_client: Any, user_id: str) -> Dict[str, Any]:
 
     deleted_tables: List[str] = []
 
-    # 1. Remove uploaded bill photos from private storage bucket
+    # Delete each page before listing again. Never lose the account link on partial failure.
     try:
-        files = supabase_client.storage.from_("pharmacy-bills").list(user_id)
-        paths = [f"{user_id}/{item['name']}" for item in (files or []) if isinstance(item, dict) and item.get("name")]
-        if paths:
-            supabase_client.storage.from_("pharmacy-bills").remove(paths)
-    except Exception as err:
-        logger.warning(f"Storage cleanup skipped for {user_id}: {err}")
+        bucket = supabase_client.storage.from_("pharmacy-bills")
+        previous = None
+        while True:
+            files = bucket.list(user_id)
+            paths = [f"{user_id}/{item['name']}" for item in (files or []) if isinstance(item, dict) and item.get("name")]
+            if not paths or paths == previous:
+                if paths:
+                    raise RuntimeError("Storage deletion did not advance")
+                break
+            bucket.remove(paths)
+            if len(files) < 100:
+                break
+            previous = paths
+    except Exception:
+        logger.warning("Bill storage cleanup failed")
+        return {"deleted": False, "error": "Bill cleanup incomplete. Please retry."}
 
     # 2. Delete user-scoped rows from all application tables
     user_tables = [
         "pharmacy_records",
         "health_metrics",
+        "health_insights",
         "consultations",
         "journal_entries",
         "lab_rows",
-        "habit_checkins",
+        # Both schemas cascade check-ins when their parent habit is deleted.
         "habits",
         "appointments",
         "reminders",
@@ -336,12 +347,15 @@ def delete_all_user_data(supabase_client: Any, user_id: str) -> Dict[str, Any]:
             supabase_client.table(table).delete().eq("user_id", user_id).execute()
             deleted_tables.append(table)
         except Exception as err:
-            logger.debug(f"Table {table} cleanup note for {user_id}: {err}")
+            if getattr(err, "code", None) not in ("42P01", "PGRST205"):
+                logger.warning("Record cleanup failed for table %s", table)
+                return {"deleted": False, "error": "Record cleanup incomplete. Please retry."}
 
     try:
         supabase_client.table("users").delete().eq("id", user_id).execute()
         deleted_tables.append("users")
     except Exception as err:
-        logger.warning(f"Users row cleanup failed for {user_id}: {err}")
+        logger.warning("User row cleanup failed")
+        return {"deleted": False, "error": "User cleanup incomplete. Please retry."}
 
     return {"deleted": True, "tables": deleted_tables}

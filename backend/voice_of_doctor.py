@@ -17,12 +17,13 @@ def text_to_speech(input_text: str, output_filepath: str) -> str:
         audioobj = gTTS(
             text=input_text,
             lang=language,
-            slow=False
+            slow=False,
+            timeout=(4, 12)
         )
         audioobj.save(output_filepath)
         return output_filepath
     except Exception as e:
-        logger.error(f"gTTS error: {e}")
+        logger.error("gTTS unavailable")
         raise
 
 def text_to_speech_elevenLabs(input_text: str, output_filepath: str) -> str:
@@ -41,7 +42,7 @@ def text_to_speech_elevenLabs(input_text: str, output_filepath: str) -> str:
         return text_to_speech(input_text, output_filepath)
 
     try:
-        client = ElevenLabs(api_key=ELEVENLABS_API_KEY)
+        client = ElevenLabs(api_key=ELEVENLABS_API_KEY, timeout=15)
         audio_stream = client.text_to_speech.convert(
             text=input_text,
             voice_id="JBFqnCBsd6RMkjVDRZzb",  # Aria's voice ID
@@ -53,5 +54,5 @@ def text_to_speech_elevenLabs(input_text: str, output_filepath: str) -> str:
                 f.write(chunk)
         return output_filepath
     except Exception as e:
-        logger.warning(f"ElevenLabs TTS failed ({e}), falling back to gTTS")
+        logger.warning("ElevenLabs unavailable, trying speech fallback")
         return text_to_speech(input_text, output_filepath)

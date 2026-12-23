@@ -12,16 +12,16 @@ import re
 import json
 import logging
 import asyncio
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from typing import Dict, List, Any, Optional
 from dotenv import load_dotenv
 
+from scheduler import companion
 from safety.validator import validate_output, ValidationContext
 from tools.meds import check_medication_interaction
 from tools.journal import parse_quick_journal_text
-from tools.reminders import resolve_reminder_timing
 from tools.pharmacy import semantic_search_records
-from llm.schemas import ReminderIntent
 
 load_dotenv()
 
@@ -39,10 +39,10 @@ Your Core Capabilities:
    - STRICT RETRIEVAL RULE: You ONLY retrieve from their saved records. NEVER recommend or say "you should take...".
    - Repeat the exact retrieved summary ("Last time (date), Dr. X prescribed A, B, C for this... If it's different or worse, see a doctor.")
    - If nothing similar is found in their history, say so plainly and do NOT guess.
-2. Schedule Reminders: When the user asks to be reminded about a medication, drinking water, stretching, or routine, call the `schedule_reminder` tool. Extract clean activity names for the title (e.g. 'Drink water', 'Take Metformin', 'Stretch shoulders') without trailing time words (do not include phrases like 'in 1 minute' in the title; put timing in delay_minutes or time_str).
-   - If the user asks to be reminded based on their saved medications/bills (e.g. "remind me of my meds timely"), FIRST call `search_my_medical_history(query="my medications")` to read their saved medicines, quantities, bill_date, and timing notes (e.g. morning after breakfast -> 09:00 AM, afternoon -> 02:00 PM, night -> 09:00 PM). Use ONLY the `[MOST RECENT PRESCRIPTION]` unless the user explicitly asks for an older record.
-   - Calculate the remaining course `duration_days` intelligently from the printed quantity & daily frequency (e.g. 10 tabs taken twice daily = 5 days; 5 tabs once daily = 5 days) minus days elapsed since `bill_date` (minimum 1 day), and pass `duration_days` + `recurring=True` to `schedule_reminder` so reminders auto-stop when the prescription ends!
-   - If the user says they finished their course or asks to stop/cancel reminders, call `stop_medication_reminders`.
+2. Schedule Reminders: ONLY when the user explicitly asks to be reminded about a medication, drinking water, stretching, or routine, call the `schedule_reminder` tool. NEVER proactively suggest, create, or schedule reminders on your own during normal conversation, symptom checks, or history lookups. Extract clean activity names for the title (e.g. 'Drink water', 'Take Metformin', 'Stretch shoulders') without trailing time words (do not include phrases like 'in 1 minute' in the title; put timing in delay_minutes or time_str).
+   - Understand English and Hinglish. Draft one reminder at a time. Never claim a reminder changed without confirmation. Ask for missing times or ambiguous dates. For tomorrow use date and time_str.
+   - Never derive schedules or course lengths from records, quantities, purchase dates, AI advice or past prescriptions. Ask for explicit user-provided timing and duration. Never include doses in titles.
+   - For listing, changing or stopping alerts use stop_medication_reminders to open the agenda. Users can cancel individual reminders there, then create a replacement.
 3. Check Medications & Interactions: When the user asks about combining medicines or asks about a drug (e.g. "Can I take aspirin with ibuprofen?" or "What is Dolo?"), call the `check_drug_interaction` tool to fetch official grounded information, then explain the findings in clear, conversational language.
 4. Log Symptoms & Habits: When the user reports health logs (e.g. "headache 6/10", "slept only 4 hours", "drank 3 glasses of water"), call the `log_health_journal` tool.
 5. Health & Wellness Advice: Provide practical, empathetic self-care guidance (rest, hydration, posture, fever care). Always outline warning signs for when they should see a doctor.
@@ -77,7 +77,7 @@ AGENT_TOOLS = [
         "type": "function",
         "function": {
             "name": "schedule_reminder",
-            "description": "Schedule an active health, medication, or wellness reminder that alerts the user on Telegram at the specified time.",
+            "description": "Propose one reminder for review at an explicit user-specified time.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -89,17 +89,18 @@ AGENT_TOOLS = [
                         "type": ["integer", "null"],
                         "description": "Minutes from right now when the reminder should fire (e.g. 15 for 'in 15 minutes'). Leave null if time_str is provided."
                     },
+                    "date": {"type":["string","null"], "description":"Local YYYY-MM-DD for a dated request."},
                     "time_str": {
                         "type": ["string", "null"],
                         "description": "Specific time of day if mentioned (e.g. '8:00 PM', '09:00 AM'). Leave null if delay_minutes is provided."
                     },
                     "recurring": {
                         "type": ["boolean", "null"],
-                        "description": "True if this should repeat daily (e.g. daily medication course reminders)."
+                        "description": "True ONLY if the user explicitly says 'daily', 'every day', or similar. Must be false/null for a one-time reminder like 'remind me of the meds at 9 am'."
                     },
                     "duration_days": {
                         "type": ["integer", "null"],
-                        "description": "Number of days the prescription/course should run before auto-stopping (e.g. 5 for a 5-day course). Calculated from tablet count & frequency."
+                        "description": "Number of days the prescription/course should run before auto-stopping (e.g. 5 for a 5-day course). Only use a duration explicitly supplied by the user."
                     }
                 },
                 "required": ["title"]
@@ -110,13 +111,13 @@ AGENT_TOOLS = [
         "type": "function",
         "function": {
             "name": "stop_medication_reminders",
-            "description": "Stop/complete active scheduled reminders when the user finishes their course or asks to cancel reminders.",
+            "description": "Display upcoming reminders with individual cancellation controls.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "keyword": {
                         "type": "string",
-                        "description": "Optional medicine/title keyword to stop specific reminders, or empty to stop all active reminders."
+                        "description": "Leave empty to show upcoming reminders."
                     }
                 }
             }
@@ -206,6 +207,30 @@ def sanitize_reminder_title(title: str) -> str:
     # Capitalize the first letter
     return (cleaned[0].upper() + cleaned[1:]) if cleaned else "Health Routine"
 
+def _load_history(supabase_client, chat_id):
+    try:
+        user_id = companion.linked(supabase_client, chat_id)["id"]
+    except ValueError:
+        return None, None
+    rec_res = (
+        supabase_client.table("pharmacy_records")
+        .select("id, bill_date, doctor_name, symptom_or_diagnosis, medicines, notes, pharmacy_name, created_at")
+        .eq("user_id", user_id)
+        .order("created_at", desc=True)
+        .limit(50)
+        .execute()
+    )
+    con_res = (
+        supabase_client.table("consultations")
+        .select("id, consultation_type, transcription, analysis, created_at")
+        .eq("user_id", user_id)
+        .order("created_at", desc=True)
+        .limit(30)
+        .execute()
+    )
+    return rec_res.data or [], con_res.data or []
+
+
 async def execute_agent_tool(
     chat_id: int,
     tool_name: str,
@@ -214,7 +239,7 @@ async def execute_agent_tool(
     supabase_client=None,
 ) -> Dict[str, Any]:
     """Execute autonomous agent tools in code"""
-    logger.info(f"Agent executing tool '{tool_name}' with args {args} for chat {chat_id}")
+    logger.info(f"Agent executing tool '{tool_name}'")
 
     if tool_name == "search_my_medical_history":
         query = (args.get("query") or "").strip()
@@ -224,38 +249,10 @@ async def execute_agent_tool(
                 "answer": "Medical history database is not connected right now."
             }
         try:
-            user_res = (
-                supabase_client.table("users")
-                .select("id")
-                .eq("telegram_chat_id", str(chat_id))
-                .limit(1)
-                .execute()
-            )
-            if not user_res.data:
-                return {
-                    "status": "unlinked",
-                    "answer": "Your Telegram chat is not linked to a Medly account yet. Simply send `/link your@email.com` (the email you use on Medly) or tap 'Open in Telegram App' on your Dashboard."
-                }
-            user_id = user_res.data[0]["id"]
-            rec_res = (
-                supabase_client.table("pharmacy_records")
-                .select("id, bill_date, doctor_name, symptom_or_diagnosis, medicines, notes, pharmacy_name, created_at")
-                .eq("user_id", user_id)
-                .order("created_at", desc=True)
-                .limit(50)
-                .execute()
-            )
-            con_res = (
-                supabase_client.table("consultations")
-                .select("id, consultation_type, transcription, analysis, created_at")
-                .eq("user_id", user_id)
-                .order("created_at", desc=True)
-                .limit(30)
-                .execute()
-            )
-            records = rec_res.data or []
-            consultations = con_res.data or []
-            search_res = semantic_search_records(records, query, consultations=consultations)
+            records, consultations = await asyncio.to_thread(_load_history, supabase_client, chat_id)
+            if records is None:
+                return {"status": "unlinked", "answer": "Connect Telegram from your Medly dashboard first."}
+            search_res = await asyncio.to_thread(semantic_search_records, records, query, consultations=consultations)
             return {
                 "status": "found" if search_res["matched"] else "not_found",
                 "matched": search_res["matched"],
@@ -266,103 +263,14 @@ async def execute_agent_tool(
             logger.error(f"History search error for chat {chat_id}: {err}")
             return {"status": "error", "answer": "Could not search your saved history right now."}
 
-    if tool_name == "schedule_reminder":
-        from zoneinfo import ZoneInfo
-        raw_title = args.get("title", "Health Routine")
-        title = sanitize_reminder_title(raw_title)
-        delay_mins = args.get("delay_minutes")
-        time_str = args.get("time_str")
-        recurring = bool(args.get("recurring", False))
-        duration_days = args.get("duration_days")
-
-        ist = ZoneInfo("Asia/Kolkata")
-        now_utc = datetime.now(timezone.utc)
-        target_utc = now_utc + timedelta(minutes=1)
-        delay_seconds = 60.0
-
-        if delay_mins is not None and delay_mins > 0:
-            delay_seconds = float(delay_mins * 60)
-            target_utc = now_utc + timedelta(seconds=delay_seconds)
-        elif time_str:
-            try:
-                now_ist = datetime.now(ist)
-                for fmt in ["%I:%M %p", "%I:%M%p", "%I %p", "%H:%M"]:
-                    try:
-                        t = datetime.strptime(time_str.strip(), fmt).time()
-                        target_ist = datetime.combine(now_ist.date(), t, tzinfo=ist)
-                        if target_ist <= now_ist:
-                            target_ist += timedelta(days=1)
-                        target_utc = target_ist.astimezone(timezone.utc)
-                        delay_seconds = max(10.0, (target_utc - now_utc).total_seconds())
-                        break
-                    except ValueError:
-                        pass
-            except Exception:
-                delay_seconds = 300.0
-                target_utc = now_utc + timedelta(seconds=delay_seconds)
-
-        # Persist to Supabase reminders table so /tick delivers even after Render restarts/sleeps
-        persisted = False
-        rrule_val = None
-        if recurring:
-            if duration_days and int(duration_days) > 0:
-                until_utc = target_utc + timedelta(days=int(duration_days) - 1, hours=1)
-                rrule_val = f"FREQ=DAILY;UNTIL={until_utc.isoformat()}"
-            else:
-                rrule_val = "FREQ=DAILY"
-
-        if supabase_client:
-            try:
-                u_res = supabase_client.table("users").select("id").eq("telegram_chat_id", str(chat_id)).limit(1).execute()
-                if u_res.data:
-                    supabase_client.table("reminders").insert({
-                        "user_id": u_res.data[0]["id"],
-                        "title": title,
-                        "rrule": rrule_val,
-                        "next_fire_at": target_utc.isoformat(),
-                        "status": "active",
-                    }).execute()
-                    persisted = True
-            except Exception as err:
-                logger.warning(f"Could not persist reminder to Supabase: {err}")
-
-        # For short-term alerts (<= 10 mins) or unpersisted fallback, also schedule immediate background task
-        if dispatch_reminder_fn and (not persisted or delay_seconds <= 600):
-            asyncio.create_task(dispatch_reminder_fn(chat_id, title, delay_seconds))
-            logger.info(f"Active reminder scheduled in {delay_seconds:.1f}s for chat {chat_id}")
-
-        return {
-            "status": "scheduled",
-            "title": title,
-            "recurring": recurring,
-            "duration_days": int(duration_days) if duration_days else None,
-            "persisted_in_db": persisted,
-            "scheduled_for_ist": target_utc.astimezone(ist).strftime("%Y-%m-%d %I:%M %p IST"),
-            "fires_in_minutes": round(delay_seconds / 60, 1)
-        }
-
-    elif tool_name == "stop_medication_reminders":
-        keyword = (args.get("keyword") or "").strip().lower()
-        stopped_count = 0
-        if supabase_client:
-            try:
-                u_res = supabase_client.table("users").select("id").eq("telegram_chat_id", str(chat_id)).limit(1).execute()
-                if u_res.data:
-                    uid = u_res.data[0]["id"]
-                    active_res = supabase_client.table("reminders").select("id, title").eq("user_id", uid).eq("status", "active").execute()
-                    for r in active_res.data or []:
-                        if not keyword or keyword in (r.get("title") or "").lower():
-                            supabase_client.table("reminders").update({"status": "completed"}).eq("id", r["id"]).execute()
-                            stopped_count += 1
-            except Exception as err:
-                logger.warning(f"Failed stopping reminders for {chat_id}: {err}")
-        return {"status": "stopped", "stopped_count": stopped_count}
+    if tool_name in ("schedule_reminder", "stop_medication_reminders"):
+        return {"status":"review_required"}
 
     elif tool_name == "check_drug_interaction":
         drugs = args.get("drug_names", [])
         if not drugs:
             return {"status": "error", "message": "No drug names provided"}
-        med_res = check_medication_interaction(drugs)
+        med_res = await asyncio.to_thread(check_medication_interaction, drugs)
         return {
             "status": med_res.status,
             "drugs_resolved": [d.dict() for d in med_res.drugs_resolved],
@@ -390,7 +298,8 @@ async def run_agent_turn(
     user_message: str,
     dispatch_reminder_fn=None,
     supabase_client=None,
-) -> str:
+    update_id=None,
+) -> str | tuple:
     """
     Execute one full agent turn with multi-turn memory and tool execution.
     """
@@ -399,8 +308,8 @@ async def run_agent_turn(
         return "Medly companion is running in fallback mode. Please configure GROQ_API_KEY in backend/.env."
 
     try:
-        from groq import Groq
-        client = Groq(api_key=groq_key)
+        from groq import AsyncGroq
+        client = AsyncGroq(api_key=groq_key, timeout=15, max_retries=0)
     except Exception as e:
         logger.error(f"Failed to initialize Groq client: {e}")
         return "I am having trouble connecting right now. Please try again in a moment."
@@ -410,7 +319,15 @@ async def run_agent_turn(
     history = get_history(chat_id)
 
     # 2. Prepare payload with system prompt and full history
-    messages_payload = [{"role": "system", "content": MEDLY_SYSTEM_PROMPT}]
+    prompt = MEDLY_SYSTEM_PROMPT
+    if supabase_client:
+        try:
+            owner = await asyncio.to_thread(companion.linked, supabase_client, chat_id)
+            local = companion.utcnow().astimezone(ZoneInfo(owner["timezone"]))
+            prompt += f"\nCurrent local date and time: {local.isoformat()}"
+        except Exception:
+            pass
+    messages_payload = [{"role": "system", "content": prompt}]
     for msg in history:
         # Sanitize entries for Groq API
         clean_msg = {"role": msg["role"], "content": msg.get("content")}
@@ -430,7 +347,7 @@ async def run_agent_turn(
 
     for m in agent_models:
         try:
-            first_resp = client.chat.completions.create(
+            first_resp = await client.chat.completions.create(
                 messages=messages_payload,
                 model=m,
                 tools=AGENT_TOOLS,
@@ -449,7 +366,6 @@ async def run_agent_turn(
 
     # 4. Multi-step tool execution loop (allows chained calls e.g. search history -> schedule reminders)
     confirmed_doses = set()
-    scheduled_titles: List[str] = []
     last_history_answer = ""
     final_text = ""
     current_resp = first_resp
@@ -461,6 +377,28 @@ async def run_agent_turn(
         if not tool_calls:
             final_text = choice_msg.content or ""
             break
+
+        # Reminder tools end this turn with a real review card, never an LLM claim of success.
+        for tc in tool_calls:
+            name = tc.function.name
+            if name not in ("schedule_reminder", "stop_medication_reminders"):
+                continue
+            try:
+                if name == "stop_medication_reminders":
+                    result = await asyncio.to_thread(companion.agenda, supabase_client, chat_id)
+                else:
+                    args = json.loads(tc.function.arguments)
+                    args["title"] = sanitize_reminder_title(args.get("title"))
+                    key = f"telegram:{chat_id}:{update_id}" if update_id is not None else None
+                    result = await asyncio.to_thread(companion.proposal, supabase_client, chat_id, args, key)
+            except ValueError:
+                return "Check that Telegram is connected and specify a future date and time."
+            except Exception as exc:
+                if getattr(exc, "code", None) == "23505":
+                    return "This request was already processed. Check /reminders."
+                return "Couldn't load reminders. Please check your Telegram connection."
+            append_to_history(chat_id, "assistant", result[0])
+            return result
 
         append_to_history(
             chat_id,
@@ -494,8 +432,6 @@ async def run_agent_turn(
                             for field in (med.get("strength"), med.get("quantity")):
                                 if field:
                                     confirmed_doses.add(str(field).lower())
-            elif t_name == "schedule_reminder" and t_result.get("status") == "scheduled":
-                scheduled_titles.append(f"{t_result.get('title')} ({t_result.get('scheduled_for_ist')})")
             append_to_history(
                 chat_id,
                 "tool",
@@ -505,7 +441,7 @@ async def run_agent_turn(
             )
 
         updated_history = get_history(chat_id)
-        next_payload = [{"role": "system", "content": MEDLY_SYSTEM_PROMPT}]
+        next_payload = [{"role": "system", "content": prompt}]
         for msg in updated_history:
             clean_msg = {"role": msg["role"], "content": msg.get("content")}
             if msg.get("tool_calls"):
@@ -518,7 +454,7 @@ async def run_agent_turn(
 
         try:
             if step < 3:
-                current_resp = client.chat.completions.create(
+                current_resp = await client.chat.completions.create(
                     messages=next_payload,
                     model=chosen_model or "openai/gpt-oss-20b",
                     tools=AGENT_TOOLS,
@@ -527,7 +463,7 @@ async def run_agent_turn(
                     max_tokens=1500
                 )
             else:
-                current_resp = client.chat.completions.create(
+                current_resp = await client.chat.completions.create(
                     messages=next_payload,
                     model=chosen_model or "openai/gpt-oss-20b",
                     tool_choice="none",
@@ -540,9 +476,7 @@ async def run_agent_turn(
             break
 
     if not final_text.strip():
-        if scheduled_titles:
-            final_text = "⏰ Scheduled your medication reminders:\n• " + "\n• ".join(scheduled_titles)
-        elif last_history_answer:
+        if last_history_answer:
             final_text = last_history_answer
         else:
             final_text = "I've updated your health companion! How else can I help?"
@@ -557,14 +491,8 @@ async def run_agent_turn(
     if val_res.is_valid:
         verified_text = val_res.sanitized_text or final_text
     else:
-        logger.warning(f"Validator filtered agent message: {val_res.rejection_reasons}")
-        if scheduled_titles:
-            verified_text = (
-                "⏰ Scheduled your medication reminders:\n• "
-                + "\n• ".join(scheduled_titles)
-                + "\n\nThey will automatically end once your course finishes, or tap 'Course Ended' on any alert."
-            )
-        elif any("dose" in r.lower() for r in val_res.rejection_reasons):
+        logger.warning("Validator filtered agent message")
+        if any("dose" in r.lower() for r in val_res.rejection_reasons):
             import re
             sanitized = re.sub(
                 r"\(?\b(?:\d+(?:-\d+)?|\d+(?:\.\d+)?)\s*(?:mg|mcg|µg|ml|iu|tablets?|capsules?|pills?)\b\)?",

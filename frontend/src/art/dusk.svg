@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 480" preserveAspectRatio="xMidYMid slice">
+ <defs>
+ <linearGradient id="sky" x2="0" y2=".8"><stop stop-color="#c2b5ff"/><stop offset=".65" stop-color="#ffcbe5"/><stop offset="1" stop-color="#ffe3bc"/></linearGradient>
+ <linearGradient id="lake" x2="0" y2="1"><stop stop-color="#ffe2c7"/><stop offset="1" stop-color="#b18afb"/></linearGradient>
+ <linearGradient id="hills" x2="0" y2="1"><stop stop-color="#9c7ded"/><stop offset="1" stop-color="#7360cb"/></linearGradient>
+ </defs>
+ <path fill="url(#sky)" d="M0 0H760V480H0Z"/>
+ <circle cx="456" cy="223" r="100" fill="#fff6db"/>
+ <path fill="#daa7e3" d="M0 250L251 190L365 247L414 240L512 272L699 134L760 130V371H0Z"/>
+ <path fill="#bb8cdc" d="M0 249L228 211L455 290L619 207L760 197V365H0Z"/>
+ <path fill="url(#lake)" d="M0 294H760V480H0Z"/>
+ <path fill="#fff4d7" d="M380 299L530 300L400 307L505 312L425 319L545 325L380 326L472 313L357 309L424 305Z"/>
+ <path fill="url(#hills)" d="M0 160Q145 223 390 323L70 375L0 390ZM760 167Q704 170 490 298L760 324Z"/>
+ <path fill="#6252b9" d="M760 260L646 294L518 349L392 368L642 385L760 380Z"/>
+ <path fill="#4b4099" d="M760 300L514 418L111 480H760ZM0 224Q265 391 399 430L180 480H0Z"/>
+ <path d="M291 92q14 -3 21 7q4 -11 17 -12M340 76q10 -2 14 4q5 -8 13 -8M318 116q11 -2 17 6q5 -9 16 -10" stroke="#7864bd" stroke-width="3" fill="none"/>
+</svg>

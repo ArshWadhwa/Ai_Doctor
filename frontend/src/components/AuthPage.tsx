@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import { AsklepiosCross } from './BrandElements';
+import { Brand } from './Workspace';
 import { 
   Mail, 
   Lock, 
@@ -138,42 +138,16 @@ const AuthPage: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-[#edf2f7] py-8 px-4 flex flex-col items-center justify-center antialiased">
-      {/* Back to Homepage button */}
-      <div className="w-full max-w-md mb-6 flex items-center justify-between">
-        <Link 
-          to="/" 
-          className="inline-flex items-center gap-2 text-xs font-semibold text-slate-500 hover:text-slate-900 transition-colors"
-        >
-          <ArrowLeft size={14} />
-          <span>Return to Homepage</span>
-        </Link>
-        <span className="flex items-center gap-1.5 text-xs text-slate-400 font-medium">
-          <ShieldCheck size={14} className="text-blue-600" />
-          Private & Secure Account
-        </span>
-      </div>
-
-      {/* Floating Auth Card */}
-      <div className="w-full max-w-md bg-white rounded-[32px] border border-slate-200/80 shadow-2xl p-8 sm:p-10 relative overflow-hidden">
-        {/* Subtle background glow */}
-        <div className="absolute -top-24 -right-24 w-48 h-48 bg-blue-100/50 rounded-full blur-3xl pointer-events-none" />
-
-        {/* Brand Header */}
-        <div className="text-center mb-8">
-          <div className="inline-flex items-center justify-center w-14 h-14 bg-slate-50 border border-slate-200/80 rounded-2xl mb-4 text-slate-900 shadow-sm transition-transform hover:rotate-90 duration-300">
-            <AsklepiosCross size={26} />
-          </div>
-          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900">
-            Medly
-          </h1>
-          <p className="text-xs sm:text-sm text-slate-500 mt-1">
-            {isLogin 
-              ? 'Personalized Health AI & Diagnostic Workspace' 
-              : 'Create your private clinical account to begin'}
-          </p>
+    <div className="auth-page">
+      <div className="auth-wrap">
+        <div className="auth-side">
+          <div className="theme-art" />
+          <Brand />
+          <p>Your health,<br />in one place.</p>
         </div>
-
+        <div className="auth-form">
+          <Link to="/" className="inline-flex items-center gap-2 text-xs font-semibold text-slate-600 mb-6"><ArrowLeft size={15} /> Back to home</Link>
+          <h1 className="text-3xl font-bold tracking-tight mb-6">{emailSentTo ? 'One more step' : isLogin ? 'Welcome back' : 'Create your account'}</h1>
         {emailSentTo ? (
           <div className="py-2 text-center animate-in fade-in zoom-in-95 duration-200">
             <div className="inline-flex items-center justify-center w-16 h-16 bg-blue-50 border border-blue-100 rounded-2xl mb-4 text-blue-600 shadow-sm">
@@ -442,6 +416,7 @@ const AuthPage: React.FC = () => {
             </div>
           </>
         )}
+      </div>
       </div>
     </div>
   );

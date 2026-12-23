@@ -13,7 +13,7 @@ const getApiBaseUrl = () => {
   
   const host = window.location.hostname === '127.0.0.1' ? '127.0.0.1' : 'localhost';
   const localApiUrl = `http://${host}:8000`;
-  const productionApiUrl = process.env.REACT_APP_API_BASE_URL || 'https://ai-doctor-tq5i.onrender.com';
+  const productionApiUrl = process.env.REACT_APP_API_BASE_URL || process.env.REACT_APP_BACKEND_URL || 'https://ai-doctor-tq5i.onrender.com';
   
   if (isDevelopment) {
     return localApiUrl;
@@ -39,6 +39,15 @@ export interface ConsultationResult {
   transcription: string;
   analysis: string;
   audio_url?: string;
+  is_emergency?: boolean;
+  red_flag_category?: string;
+}
+
+export function recordingFilename(audio: Blob) {
+  const extension: Record<string, string> = {
+    'audio/webm': 'webm', 'audio/mp4': 'mp4', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3',
+  };
+  return 'recording.' + (extension[audio.type.split(';')[0]] || 'wav');
 }
 
 export const consultationService = {
@@ -55,7 +64,7 @@ export const consultationService = {
     }
     
     if (audio) {
-      formData.append('audio', audio, 'audio.wav');
+      formData.append('audio', audio, recordingFilename(audio));
     }
     
     // ✅ ADD TEXT INPUT TO FORMDATA
@@ -63,27 +72,12 @@ export const consultationService = {
       formData.append('text_input', textInput);
     }
 
-    try {
-      const response = await axios.post(
-        `${API_BASE_URL}/medical-consultation`,
-        formData,
-        {
-          headers: {
-            'Content-Type': 'multipart/form-data',
-          },
-        }
-      );
-
-      return response.data;
-    } catch (error) {
-      console.error('Consultation API Error:', error);
-      if (axios.isAxiosError(error)) {
-        console.error('Response data:', error.response?.data);
-        console.error('Response status:', error.response?.status);
-        console.error('Response headers:', error.response?.headers);
-      }
-      throw error;
-    }
+    formData.append('include_audio', 'false');
+    const response = await api.post('/medical-consultation', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 75000,
+    });
+    return response.data;
   },
 
   // Transcribe audio only
@@ -178,6 +172,21 @@ async function getAuthHeaders(): Promise<Record<string, string>> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+export async function getTelegramLink(): Promise<string> {
+  const { data } = await api.post('/api/telegram/link', {}, { headers: await getAuthHeaders() });
+  return `https://t.me/MedlyHealthBot?start=link_${encodeURIComponent(data.token)}`;
+}
+
+export async function requestInsights(path: string, body?: object) {
+  const response = await api.request({
+    url: '/api/health-insights' + path,
+    method: body ? 'POST' : 'GET',
+    headers: await getAuthHeaders(),
+    data: body,
+  });
+  return response.data;
+}
+
 export const pharmacyService = {
   async scanBill(image: File): Promise<PharmacyScanResult> {
     const headers = await getAuthHeaders();
@@ -237,3 +246,49 @@ export const pharmacyService = {
 };
 
 export default api;
+
+export type UserProfileData = {
+  id: string;
+  email: string;
+  first_name: string;
+  last_name: string;
+  timezone: string;
+  telegram_connected: boolean;
+  auto_checkin: boolean;
+};
+
+export const profileApi = {
+  async get(): Promise<UserProfileData> {
+    const headers = await getAuthHeaders();
+    const { data } = await api.get<UserProfileData>('/api/profile', { headers });
+    return data;
+  },
+  async update(payload: { first_name: string; last_name: string; email: string; timezone: string }): Promise<UserProfileData> {
+    const headers = await getAuthHeaders();
+    const { data } = await api.put<UserProfileData>('/api/profile', payload, { headers });
+    return data;
+  },
+};
+
+export type ReminderSummary = {
+  connected: boolean;
+  automatic?: boolean;
+  upcoming: { id: string; title: string; consultation_id: string | null; when: string; rrule: string | null }[];
+  recent: { response: string | null; due_at: string; reminders: { title: string; consultation_id: string | null } }[];
+};
+
+export const reminders = {
+  async list(visit?: string): Promise<ReminderSummary> {
+    return (await api.get('/api/reminders', { params: { visit }, headers: await getAuthHeaders() })).data;
+  },
+  async add(consultation_id: string, purpose: string, when: string, days: number) {
+    await api.post('/api/reminders', { consultation_id, purpose, when, days,
+      zone: Intl.DateTimeFormat().resolvedOptions().timeZone }, { headers: await getAuthHeaders() });
+  },
+  async checkins(enabled: boolean) {
+    await api.put('/api/reminders/checkins', { enabled }, { headers: await getAuthHeaders() });
+  },
+  async cancel(id: string) {
+    await api.delete('/api/reminders/' + id, { headers: await getAuthHeaders() });
+  },
+};

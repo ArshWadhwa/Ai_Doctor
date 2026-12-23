@@ -3,7 +3,7 @@ import base64
 import logging
 import requests
 from dotenv import load_dotenv
-from functools import lru_cache
+from time import monotonic
 from groq import Groq
 
 load_dotenv()
@@ -40,7 +40,7 @@ def get_groq_client():
         return None
     if _groq_client is None:
         try:
-            _groq_client = Groq(api_key=current_key)
+            _groq_client = Groq(api_key=current_key, timeout=12, max_retries=0)
         except Exception as e:
             logger.warning(f"Could not initialize Groq client: {e}")
             _groq_client = None
@@ -59,7 +59,7 @@ def encode_image(image_path: str) -> str:
     with open(image_path, "rb") as image_file:
         return base64.b64encode(image_file.read()).decode("utf-8")
 
-def analyze_image_with_query(query: str, model: str = None, encoded_image: str = "") -> str:
+def analyze_image_with_query(query: str, model: str = None, encoded_image: str = "", *, mime_type: str = "image/jpeg") -> str:
     """
     Analyze image with clinical query using OpenRouter multimodal vision models
     (or Groq if an explicit supported Groq vision model is provided).
@@ -76,7 +76,7 @@ def analyze_image_with_query(query: str, model: str = None, encoded_image: str =
                         {
                             "type": "image_url",
                             "image_url": {
-                                "url": f"data:image/jpeg;base64,{encoded_image}"
+                                "url": f"data:{mime_type};base64,{encoded_image}"
                             },
                         },
                     ],
@@ -85,13 +85,13 @@ def analyze_image_with_query(query: str, model: str = None, encoded_image: str =
             chat_completion = groq_client.chat.completions.create(
                 messages=messages,
                 model=model,
-                timeout=30.0
+                timeout=15.0
             )
             content = chat_completion.choices[0].message.content
             if content and content.strip():
                 return clean_medical_text(content)
         except Exception as groq_err:
-            logger.warning(f"Groq vision analysis failed ({groq_err}), switching to OpenRouter vision fallback...")
+            logger.warning(f"Groq vision analysis failed, switching to OpenRouter vision fallback...")
 
     # 2. OpenRouter Vision models
     if OPENROUTER_API_KEY:
@@ -110,7 +110,7 @@ def analyze_image_with_query(query: str, model: str = None, encoded_image: str =
                             {
                                 "type": "image_url",
                                 "image_url": {
-                                    "url": f"data:image/jpeg;base64,{encoded_image}"
+                                    "url": f"data:{mime_type};base64,{encoded_image}"
                                 }
                             }
                         ]
@@ -122,7 +122,7 @@ def analyze_image_with_query(query: str, model: str = None, encoded_image: str =
                     "https://openrouter.ai/api/v1/chat/completions",
                     headers=headers,
                     json=payload,
-                    timeout=40
+                    timeout=(4, 15)
                 )
                 if response.status_code == 200:
                     result = response.json()
@@ -130,9 +130,9 @@ def analyze_image_with_query(query: str, model: str = None, encoded_image: str =
                         content = result["choices"][0]["message"]["content"]
                         if content and content.strip():
                             return clean_medical_text(content)
-                logger.warning(f"OpenRouter vision with {v_model} returned {response.status_code}: {response.text[:100]}")
+                logger.warning(f"OpenRouter vision with {v_model} returned {response.status_code}")
             except Exception as e:
-                logger.warning(f"Error querying OpenRouter vision model {v_model}: {e}")
+                logger.warning(f"Error querying OpenRouter vision model {v_model}")
                 continue
     return ""
 
@@ -147,14 +147,17 @@ def analyze_text_only(query: str, model: str = None) -> str:
     Analyze text-only medical consultation using Groq first for sub-second responses,
     with automatic fallback across free OpenRouter models.
     """
-    # 1. Try Groq first for high-speed, reliable clinical completion
+    deadline = monotonic() + 35
     groq_client = get_groq_client()
     if groq_client:
         for groq_model in ["openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b"]:
+            if monotonic() >= deadline:
+                break
             try:
                 chat_completion = groq_client.chat.completions.create(
                     messages=[{"role": "user", "content": query}],
                     model=groq_model,
+                    timeout=min(12, max(1, deadline - monotonic())),
                     temperature=0.3,
                     max_tokens=1000,
                 )
@@ -163,7 +166,7 @@ def analyze_text_only(query: str, model: str = None) -> str:
                     if content and content.strip():
                         return clean_medical_text(content)
             except Exception as e:
-                logger.warning(f"Groq text model {groq_model} failed: {e}, falling back...")
+                logger.warning(f"Groq text model {groq_model} failed, falling back...")
                 if "invalid_api_key" in str(e).lower() or "401" in str(e):
                     global _groq_disabled
                     _groq_disabled = True
@@ -171,7 +174,7 @@ def analyze_text_only(query: str, model: str = None) -> str:
 
     # 2. Fallback to OpenRouter
     if not OPENROUTER_API_KEY:
-        return "Clinical service temporarily unavailable. Please verify API credentials in backend/.env."
+        raise RuntimeError("Text provider unavailable")
 
     headers = {
         "Authorization": f"Bearer {OPENROUTER_API_KEY}",
@@ -187,6 +190,9 @@ def analyze_text_only(query: str, model: str = None) -> str:
             models_to_try.append(m)
 
     for current_model in models_to_try:
+        remaining = deadline - monotonic()
+        if remaining < 1:
+            break
         payload = {
             "model": current_model,
             "messages": [
@@ -201,7 +207,7 @@ def analyze_text_only(query: str, model: str = None) -> str:
                 "https://openrouter.ai/api/v1/chat/completions",
                 headers=headers,
                 json=payload,
-                timeout=25
+                timeout=(min(4, remaining), min(12, remaining))
             )
             if response.status_code == 200:
                 result = response.json()
@@ -212,7 +218,7 @@ def analyze_text_only(query: str, model: str = None) -> str:
             else:
                 logger.warning(f"Model {current_model} returned status {response.status_code}, trying next model...")
         except Exception as e:
-            logger.warning(f"Model {current_model} call error: {e}, trying next fallback...")
+            logger.warning(f"Model {current_model} call error, trying next fallback...")
             continue
 
-    return "Unable to generate consultation analysis at this moment. Please try again shortly."
+    raise RuntimeError("Text provider unavailable")

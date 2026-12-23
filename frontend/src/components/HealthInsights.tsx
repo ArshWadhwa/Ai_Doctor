@@ -2,32 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { supabase } from '../services/database';
-import { API_BASE_URL } from '../services/api';
-import { AsklepiosCross } from './BrandElements';
-import { 
-  ArrowLeft, 
-  RefreshCw, 
-  Loader, 
-  AlertTriangle, 
-  ShieldCheck, 
-  TrendingUp,
-  Heart,
-  CheckCircle2,
-  Trash2,
-  Activity,
-  Calendar,
-  Sparkles,
-  Info,
-  ChevronRight,
-  PieChart,
-  BarChart3,
-  MessageSquare,
-  Send,
-  Ban,
-  Bot,
-  User as UserIcon,
-  X
-} from 'lucide-react';
+import { requestInsights } from '../services/api';
+import { RefreshCw, Loader, AlertTriangle, Heart, CheckCircle2, Trash2, Activity, Sparkles, Info, ChevronRight, MessageSquare, Send, Ban, Bot, User as UserIcon, X } from 'lucide-react';
 
 interface HealthRecommendation {
   id: string;
@@ -36,7 +12,7 @@ interface HealthRecommendation {
   full_advice?: string;
   symptoms?: string;
   avoid?: string;
-  urgency: 'low' | 'medium' | 'high';
+  urgency: 'low' | 'medium' | 'high' | null;
   consultation_count: number;
   created_at: string;
 }
@@ -55,7 +31,6 @@ const HealthInsights: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
-  const [totalConsultations, setTotalConsultations] = useState(0);
   const [hasNewConsultations, setHasNewConsultations] = useState(false);
   const [consultationHistory, setConsultationHistory] = useState<any[]>([]);
 
@@ -136,12 +111,7 @@ const HealthInsights: React.FC = () => {
     setChatLoading(true);
 
     try {
-      const response = await fetch(`${API_BASE_URL}/api/health-insights/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user_id: user.id, message: textToSend })
-      });
-      const data = await response.json();
+      const data = await requestInsights('/chat', { user_id: user.id, message: textToSend });
       const botMessage: ChatMessage = {
         id: `assistant-${Date.now()}`,
         sender: 'assistant',
@@ -153,7 +123,7 @@ const HealthInsights: React.FC = () => {
       const errorMessage: ChatMessage = {
         id: `err-${Date.now()}`,
         sender: 'assistant',
-        text: "Could not reach the assistant service. Please ensure your backend server is running.",
+        text: "The assistant is unavailable right now. Please try again.",
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
       };
       setChatMessages(prev => [...prev, errorMessage]);
@@ -162,71 +132,41 @@ const HealthInsights: React.FC = () => {
     }
   };
 
-  const fetchStoredInsights = async () => {
+  const fetchStoredInsights = React.useCallback(async () => {
     if (!user?.id) return;
-    
+
     try {
       setLoading(true);
       setError(null);
       setInfoMessage(null);
-      
-      const response = await fetch(`${API_BASE_URL}/api/health-insights/${user.id}`);
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: ${response.statusText}`);
-      }
-      
-      const data = await response.json();
+
+      const data = await requestInsights('/' + user.id);
       setInsights(data.insights || []);
-      setTotalConsultations(data.consultation_count || 0);
-      
+
       if (data.source === 'extracted_from_consultations') {
-        setInfoMessage('✓ Personalized insights generated from your consultation history');
+        setInfoMessage('✓ Showing notes from up to 10 recent consultations');
       } else if (data.source === 'general_health_guidelines' || data.source === 'baseline_guidelines') {
         setInfoMessage('📋 General wellness recommendations provided - Complete consultations for personalized insights');
       }
     } catch (err) {
-      console.warn('Backend unavailable or network error fetching insights:', err);
-      // Graceful fallback: render clinical baseline recommendations so the user interface never breaks
-      const fallbackInsights: HealthRecommendation[] = [
-        {
-          id: 'baseline-1',
-          issue: 'Consultation History & Longitudinal Tracking',
-          advice: 'Complete your first consultation. Medly will automatically extract diagnosis timelines, recurrence rates, and personalized care plans.',
-          avoid: 'Avoid relying solely on general search queries when experiencing acute or worsening symptoms.',
-          urgency: 'low',
-          consultation_count: 0,
-          created_at: new Date().toISOString()
-        },
-        {
-          id: 'baseline-2',
-          issue: 'Ergonomics & Workstation Posture',
-          advice: 'Ensure lower lumbar support when sitting for long periods. Take a 2-minute posture break every 45 minutes to prevent spinal fatigue.',
-          avoid: 'Avoid sitting unsupported on beds or soft couches for longer than 30 minutes while working on a laptop.',
-          urgency: 'medium',
-          consultation_count: 0,
-          created_at: new Date().toISOString()
-        }
-      ];
-      setInsights(fallbackInsights);
-      setInfoMessage('ℹ Showing baseline clinical recommendations. Ensure your Medly backend is running on http://127.0.0.1:8000 (./dev.sh) for live personalized data.');
+      setError('We couldn’t load your consultation summaries. Please refresh to try again.');
     } finally {
       setLoading(false);
     }
-  };
+  }, [user?.id]);
 
-  const checkForNewConsultations = async () => {
+  const checkForNewConsultations = React.useCallback(async () => {
     if (!user?.id) return;
-    
+
     try {
       const { data: consultations } = await supabase
         .from('consultations')
         .select('created_at')
         .eq('user_id', user.id)
         .order('created_at', { ascending: false });
-      
-      setTotalConsultations(consultations?.length || 0);
+
       setConsultationHistory(consultations || []);
-      
+
       if (insights.length > 0 && consultations && consultations.length > 0) {
         const latestConsultation = new Date(consultations[0].created_at);
         const latestInsight = new Date(insights[0].created_at);
@@ -237,7 +177,7 @@ const HealthInsights: React.FC = () => {
     } catch (err) {
       console.error('Error checking consultations:', err);
     }
-  };
+  }, [user?.id, insights]);
 
   const generateInsights = async () => {
     if (!user?.id) return;
@@ -247,30 +187,17 @@ const HealthInsights: React.FC = () => {
     setInfoMessage(null);
 
     try {
-      const response = await fetch(`${API_BASE_URL}/api/health-insights`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ user_id: user.id })
-      });
-
-      if (!response.ok) {
-        const errorData = await response.text();
-        throw new Error(`HTTP ${response.status}: ${errorData}`);
-      }
-
-      const data = await response.json();
+      const data = await requestInsights('', { user_id: user.id });
       setInsights(data.insights || []);
-      setTotalConsultations(data.consultation_count || 0);
       setHasNewConsultations(false);
-      
+
       if (data.source === 'extracted_from_consultations') {
         setInfoMessage('✓ Updated insights generated from your latest consultations');
       } else if (data.source === 'comprehensive_wellness_guide') {
         setInfoMessage('📚 Comprehensive wellness guide provided - Complete more consultations for personalized insights');
       }
     } catch (err) {
-      console.error('Health insights error:', err);
-      setError(`Backend service unavailable at ${API_BASE_URL}. Please ensure the backend is running with './dev.sh' or './backend/run.sh'.`);
+      setError('Insights are unavailable right now. Please try again later.');
     } finally {
       setLoading(false);
     }
@@ -281,31 +208,26 @@ const HealthInsights: React.FC = () => {
   };
 
   useEffect(() => {
-    if (user?.id) {
-      fetchStoredInsights();
-      checkForNewConsultations();
-    }
-  }, [user?.id]);
+    fetchStoredInsights();
+  }, [fetchStoredInsights]);
 
   useEffect(() => {
-    if (insights.length > 0) {
-      checkForNewConsultations();
-    }
-  }, [insights]);
+    checkForNewConsultations();
+  }, [checkForNewConsultations]);
 
   const getChartData = () => {
     const now = new Date();
     const months: string[] = [];
     const monthLabels = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    
+
     for (let i = 7; i >= 0; i--) {
       const date = new Date(now.getFullYear(), now.getMonth() - i, 1);
       months.push(monthLabels[date.getMonth()]);
     }
-    
+
     const totalData = new Array(8).fill(0);
     const highPriorityData = new Array(8).fill(0);
-    
+
     consultationHistory.forEach((consultation) => {
       const date = new Date(consultation.created_at);
       const monthDiff = (now.getFullYear() - date.getFullYear()) * 12 + (now.getMonth() - date.getMonth());
@@ -314,7 +236,7 @@ const HealthInsights: React.FC = () => {
         totalData[index]++;
       }
     });
-    
+
     insights.forEach((insight) => {
       const date = new Date(insight.created_at);
       const monthDiff = (now.getFullYear() - date.getFullYear()) * 12 + (now.getMonth() - date.getMonth());
@@ -323,30 +245,30 @@ const HealthInsights: React.FC = () => {
         highPriorityData[index]++;
       }
     });
-    
-    const cumulativeTotal = totalData.map((val, idx) => 
+
+    const cumulativeTotal = totalData.map((val, idx) =>
       totalData.slice(0, idx + 1).reduce((a, b) => a + b, 0)
     );
-    const cumulativeHigh = highPriorityData.map((val, idx) => 
+    const cumulativeHigh = highPriorityData.map((val, idx) =>
       highPriorityData.slice(0, idx + 1).reduce((a, b) => a + b, 0)
     );
-    
-    return { 
-      months, 
-      totalData: cumulativeTotal, 
+
+    return {
+      months,
+      totalData: cumulativeTotal,
       highPriorityData: cumulativeHigh,
-      maxValue: Math.max(...cumulativeTotal, 30)
+      maxValue: Math.max(...cumulativeTotal, ...cumulativeHigh, 1)
     };
   };
 
   const chartData = getChartData();
-  
+
   const getChartPoints = (data: number[], maxValue: number) => {
     const baseY = 180;
     const maxY = 0;
     const xStep = 70;
     const xStart = 60;
-    
+
     return data.map((value, index) => {
       const x = xStart + index * xStep;
       const y = baseY - ((value / maxValue) * (baseY - maxY));
@@ -355,94 +277,19 @@ const HealthInsights: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-[#edf2f7] py-4 sm:py-6 px-2 sm:px-6 lg:px-8 antialiased text-slate-900 flex flex-col items-center">
-      <div className="w-full max-w-[1240px] flex flex-col gap-6">
-        
-        {/* Navigation Bar */}
-        <header className="w-full bg-white rounded-2xl sm:rounded-3xl border border-slate-200/80 shadow-sm px-6 sm:px-8 py-4 flex items-center justify-between">
-          <Link to="/" className="flex items-center gap-3 group focus:outline-none">
-            <div className="w-9 h-9 flex items-center justify-center text-slate-900 group-hover:rotate-90 transition-transform">
-              <AsklepiosCross size={24} />
-            </div>
-            <span className="font-bold text-xl tracking-tight text-slate-900">
-              Medly
-            </span>
-          </Link>
+    <div className="subpage healthinsights">
 
-          <nav className="hidden md:flex items-center gap-7">
-            <Link 
-              to="/dashboard" 
-              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
-            >
-              Dashboard
-            </Link>
-            <Link 
-              to="/consultation" 
-              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
-            >
-              Consultation
-            </Link>
-            <Link 
-              to="/bills" 
-              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
-            >
-              Pharmacy Bills
-            </Link>
-            <Link 
-              to="/health-insights" 
-              className="text-sm font-semibold text-blue-600 relative py-1"
-            >
-              Insights
-              <span className="absolute -bottom-1 left-0 right-0 h-0.5 bg-blue-600 rounded-full" />
-            </Link>
-            <Link 
-              to="/consultation-history" 
-              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
-            >
-              History
-            </Link>
-            <Link 
-              to="/profile" 
-              className="text-sm font-medium text-slate-600 hover:text-slate-900 transition-colors"
-            >
-              Profile
-            </Link>
-          </nav>
-
-          <div className="flex items-center gap-3">
-            <button
-              onClick={generateInsights}
-              disabled={loading}
-              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:text-blue-600 bg-slate-50 hover:bg-blue-50 rounded-xl border border-slate-200 transition-colors disabled:opacity-50"
-            >
-              <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
-              <span>Update Analysis</span>
-            </button>
-            <Link
-              to="/consultation"
-              className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-semibold shadow-sm transition-all"
-            >
-              New Session
-            </Link>
-          </div>
-        </header>
-
-        {/* Page Title & Status */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="page-intro">
           <div>
-            <h1 className="text-2xl sm:text-3xl font-bold text-slate-950 tracking-tight">
-              Longitudinal Health Insights
-            </h1>
-            <p className="text-xs sm:text-sm text-slate-600 mt-0.5">
-              Predictive health patterns, recurrence analysis, and AI-recommended lifestyle interventions
-            </p>
+            <h2 className="section-heading">Your health patterns</h2>
+            <p>{hasNewConsultations ? 'New consultations are available. Refresh to include them.' : 'Explore past consultations and ask questions about your records.'}</p>
           </div>
-          {hasNewConsultations && (
-            <div className="inline-flex items-center gap-2 px-3.5 py-1.5 bg-blue-50 border border-blue-200 text-blue-700 text-xs font-semibold rounded-xl shadow-sm">
-              <Sparkles size={14} />
-              <span>New Consultations Detected - Click Update</span>
-            </div>
-          )}
+          <div className="flex flex-wrap gap-3">
+            <button onClick={generateInsights} disabled={loading} className="primary-btn disabled:opacity-50">
+              <RefreshCw size={16} className={loading ? 'animate-spin' : ''} />Refresh insights
+            </button>
+            <Link to="/consultation" className="inline-flex items-center text-sm font-semibold text-blue-600">New consultation</Link>
+          </div>
         </div>
 
         {/* Error / Feedback */}
@@ -463,7 +310,7 @@ const HealthInsights: React.FC = () => {
         {loading && (
           <div className="bg-white rounded-3xl p-16 text-center border border-slate-200 shadow-sm">
             <Loader className="w-10 h-10 animate-spin mx-auto mb-3 text-blue-600" />
-            <h3 className="text-sm font-bold text-slate-900">Synthesizing Health Graph...</h3>
+            <h3 className="text-sm font-bold text-slate-900">Updating your insights…</h3>
             <p className="text-xs text-slate-500 mt-1">Cross-referencing consultation records</p>
           </div>
         )}
@@ -473,10 +320,10 @@ const HealthInsights: React.FC = () => {
             {/* Left Column: Chart */}
             <div className="lg:col-span-2 space-y-6">
               <div className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200/80 shadow-md">
-                <div className="flex items-center justify-between mb-6">
+                <div className="flex flex-wrap gap-3 items-center justify-between mb-6">
                   <div>
-                    <h2 className="text-base font-bold text-slate-950">Diagnostic Frequency Trend</h2>
-                    <p className="text-xs text-slate-500">Cumulative consultations and high-priority flags</p>
+                    <h2 className="text-base font-bold text-slate-950">Consultation trends</h2>
+                    <p className="text-xs text-slate-500">Consultations and flags from recent notes</p>
                   </div>
                   <div className="flex items-center gap-4 text-xs font-medium">
                     <div className="flex items-center gap-1.5">
@@ -485,18 +332,18 @@ const HealthInsights: React.FC = () => {
                     </div>
                     <div className="flex items-center gap-1.5">
                       <div className="w-2.5 h-2.5 bg-amber-500 rounded-full" />
-                      <span className="text-slate-600">Urgent</span>
+                      <span className="text-slate-600">Flagged</span>
                     </div>
                   </div>
                 </div>
 
                 {/* SVG Line Chart */}
-                <div className="relative h-60 w-full overflow-hidden">
-                  <svg className="w-full h-full" viewBox="0 0 600 200">
+                <div className="relative w-full overflow-hidden">
+                  <svg className="w-full h-auto" viewBox="0 0 600 210">
                     <defs>
                       <linearGradient id="blueGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="0%" stopColor="#0062ff" stopOpacity="0.3" />
-                        <stop offset="100%" stopColor="#0062ff" stopOpacity="0.0" />
+                        <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.3" />
+                        <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.0" />
                       </linearGradient>
                       <linearGradient id="amberGrad" x1="0" y1="0" x2="0" y2="1">
                         <stop offset="0%" stopColor="#f59e0b" stopOpacity="0.3" />
@@ -519,7 +366,7 @@ const HealthInsights: React.FC = () => {
                     <polyline
                       points={getChartPoints(chartData.totalData, chartData.maxValue)}
                       fill="none"
-                      stroke="#0062ff"
+                      stroke="var(--accent)"
                       strokeWidth="3"
                       strokeLinecap="round"
                       strokeLinejoin="round"
@@ -543,7 +390,7 @@ const HealthInsights: React.FC = () => {
                         key={i}
                         x={60 + i * 70}
                         y="195"
-                        fontSize="11"
+                        fontSize="16"
                         fill="#94a3b8"
                         textAnchor="middle"
                         fontFamily="monospace"
@@ -557,7 +404,7 @@ const HealthInsights: React.FC = () => {
 
               {/* Primary Featured Recommendation */}
               {insights[0] && (
-                <div 
+                <div
                   onClick={() => setSelectedInsight(insights[0])}
                   className="bg-white rounded-3xl p-6 sm:p-8 border border-slate-200/80 shadow-md hover:shadow-lg hover:border-blue-300 transition-all cursor-pointer flex items-start gap-4 group"
                 >
@@ -585,22 +432,22 @@ const HealthInsights: React.FC = () => {
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 mb-3.5">
-                      <span className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide ${
+                      {insights[0].urgency && (<span className={`inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide ${
                         insights[0].urgency === 'high' ? 'bg-red-100 text-red-800' :
                         insights[0].urgency === 'medium' ? 'bg-amber-100 text-amber-800' :
                         'bg-blue-100 text-blue-800'
                       }`}>
                         {insights[0].urgency} Priority
-                      </span>
+                      </span>)}
                       {insights[0].consultation_count > 1 && (
                         <span className="inline-block px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-purple-800">
-                          Recurred in {insights[0].consultation_count} consultations
+                          Same note in {insights[0].consultation_count} recent consultations
                         </span>
                       )}
                     </div>
 
                     <div className="text-xs sm:text-sm text-slate-700 leading-relaxed mb-3">
-                      <span className="font-semibold text-slate-900">Clinical Recommendation: </span>
+                      <span className="font-semibold text-slate-900">Saved summary: </span>
                       {insights[0].advice}
                     </div>
 
@@ -631,8 +478,8 @@ const HealthInsights: React.FC = () => {
             {/* Right Column: Other Insights */}
             <div className="space-y-4">
               {insights.slice(1, 5).map((insight, idx) => (
-                <div 
-                  key={idx} 
+                <div
+                  key={idx}
                   onClick={() => setSelectedInsight(insight)}
                   className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-sm hover:shadow-md hover:border-blue-300 transition-all cursor-pointer group"
                 >
@@ -650,13 +497,13 @@ const HealthInsights: React.FC = () => {
                     </button>
                   </div>
                   <div className="flex items-center gap-2 mb-2">
-                    <span className={`inline-block px-2 py-0.5 rounded-full text-[9px] font-bold uppercase ${
+                    {insight.urgency && (<span className={`inline-block px-2 py-0.5 rounded-full text-[9px] font-bold uppercase ${
                       insight.urgency === 'high' ? 'bg-red-100 text-red-800' :
                       insight.urgency === 'medium' ? 'bg-amber-100 text-amber-800' :
                       'bg-slate-100 text-slate-700'
                     }`}>
                       {insight.urgency}
-                    </span>
+                    </span>)}
                     <span className="text-[10px] text-slate-400">
                       {new Date(insight.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
                     </span>
@@ -689,8 +536,8 @@ const HealthInsights: React.FC = () => {
                 <MessageSquare size={20} />
               </div>
               <div>
-                <h2 className="text-base font-bold text-slate-950">Ask Your Health History</h2>
-                <p className="text-xs text-slate-500">Inquire about past symptoms, diagnosis dates, medications, and what you should avoid</p>
+                <h2 className="text-base font-bold text-slate-950">Ask about your history</h2>
+                <p className="text-xs text-slate-500">Find past symptoms, dates and notes about medications.</p>
               </div>
             </div>
             <div className="flex items-center gap-2">
@@ -801,10 +648,10 @@ const HealthInsights: React.FC = () => {
           >
             <input
               type="text"
-              value={chatInput}
+              maxLength={1000} value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
               placeholder="Ask about prior illness dates, precautions, remedies, or what to avoid..."
-              className="flex-1 bg-slate-50 border border-slate-200/90 rounded-2xl px-4 py-3 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:bg-white transition-all shadow-inner"
+              aria-label="Ask about your records" className="min-w-0 flex-1 bg-slate-50 border border-slate-200/90 rounded-2xl px-4 py-3 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-500 focus:bg-white transition-all shadow-inner"
               disabled={chatLoading}
             />
             <button
@@ -819,14 +666,14 @@ const HealthInsights: React.FC = () => {
         </div>
 
         {/* Empty State */}
-        {!loading && insights.length === 0 && !error && (
+        {!loading && !error && insights.length === 0 && (
           <div className="bg-white rounded-3xl p-16 text-center border border-slate-200 shadow-md">
             <div className="w-16 h-16 bg-blue-50 text-blue-600 rounded-3xl flex items-center justify-center mx-auto mb-4">
               <Activity size={32} />
             </div>
-            <h3 className="text-lg font-bold text-slate-950 mb-2">No Health Insights Formed Yet</h3>
+            <h3 className="text-lg font-bold text-slate-950 mb-2">No insights yet</h3>
             <p className="text-xs sm:text-sm text-slate-600 max-w-sm mx-auto mb-6">
-              Complete your first medical session. Our diagnostic models analyze past consultations to uncover meaningful patterns.
+              Your saved summaries and repeated notes will appear here after your first consultation.
             </p>
             <Link
               to="/consultation"
@@ -840,11 +687,11 @@ const HealthInsights: React.FC = () => {
 
         {/* Full Medical Details Pop-up Modal */}
         {selectedInsight && (
-          <div 
+          <div
             className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-sm transition-all"
             onClick={() => setSelectedInsight(null)}
           >
-            <div 
+            <div
               className="bg-white rounded-3xl max-w-2xl w-full p-6 sm:p-8 shadow-2xl border border-slate-200 relative max-h-[88vh] overflow-y-auto flex flex-col gap-5"
               onClick={(e) => e.stopPropagation()}
             >
@@ -852,13 +699,13 @@ const HealthInsights: React.FC = () => {
               <div className="flex items-start justify-between gap-4 border-b border-slate-100 pb-4">
                 <div>
                   <div className="flex flex-wrap items-center gap-2 mb-2">
-                    <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide ${
+                    {selectedInsight.urgency && (<span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide ${
                       selectedInsight.urgency === 'high' ? 'bg-red-100 text-red-800' :
                       selectedInsight.urgency === 'medium' ? 'bg-amber-100 text-amber-800' :
                       'bg-blue-100 text-blue-800'
                     }`}>
                       {selectedInsight.urgency} Priority
-                    </span>
+                    </span>)}
                     <span className="text-xs text-slate-500">
                       Recorded: {new Date(selectedInsight.created_at).toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' })}
                     </span>
@@ -880,7 +727,7 @@ const HealthInsights: React.FC = () => {
               {selectedInsight.consultation_count > 1 && (
                 <div className="px-4 py-2.5 bg-purple-50 border border-purple-200 rounded-2xl flex items-center gap-2 text-purple-900 text-xs font-medium">
                   <Activity size={16} className="text-purple-600 flex-shrink-0" />
-                  <span>This condition or related symptom has been documented across {selectedInsight.consultation_count} separate consultation sessions.</span>
+                  <span>This note appears in {selectedInsight.consultation_count} of your last 10 consultations.</span>
                 </div>
               )}
 
@@ -932,7 +779,6 @@ const HealthInsights: React.FC = () => {
           </div>
         )}
 
-      </div>
     </div>
   );
 };

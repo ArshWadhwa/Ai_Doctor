@@ -73,13 +73,14 @@ export const profileService = {
 // Consultation Services
 export const consultationService = {
   // Get user's consultations
-  async getConsultations(userId: string, limit: number = 10): Promise<{ data: Consultation[] | null; error: any }> {
+  async getConsultations(userId: string, limit: number = 10, offset = 0): Promise<{ data: Consultation[] | null; error: any }> {
     const { data, error } = await supabase
       .from('consultations')
       .select('*')
       .eq('user_id', userId)
       .order('created_at', { ascending: false })
-      .limit(limit);
+      .order('id', { ascending: false })
+      .range(offset, offset + limit - 1);
     
     return { data, error };
   },
